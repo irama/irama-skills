@@ -179,6 +179,9 @@ names, version numbers, scores, thresholds or hashes.>
   with the mechanism (a pointer file, a pack, a gate score).
 - Each option is an outcome the operator would recognise, never an instruction to you
   ("move CURRENT back to 4"). Exactly one carries (Recommended).
+- Never offer a command to paste or a verb to run (`/push`, `/merge`, a deploy script) for a
+  step a ship run can do. Offer the outcome ("Ship it now"): a reply that picks it re-pins the
+  approval (Background step 0b f), and the next ship run does the step.
 - Leave out process detail: which reviewer ran, that a tool is missing, retries, voided
   approvals. The operator cannot act on it.
 - Findings that do not bear on the choice go in a second comment, posted after this one,
@@ -357,6 +360,15 @@ only.
       approval time, so the poller's next tick starts a normal `--ship` run for it. If the
       loop hits three rounds, a fix crosses the limits, or `repin` refuses, record the
       commit with `$J run` as in b), say why on the card, and stop.
+   f) **A reply that picks shipping** (a digit or words choosing an option that ships, such as
+      "1" when option 1 ships, "ship it" or "push it", with nothing to fix first): re-pin on
+      that reply, so the poller's next tick starts a `--ship` run that does every ship step.
+      Make no `$J run` call first, because a run change makes the reply too old to consent.
+      Run `$J repin <id> --target <t> --head-sha <job branch head> --comment <reply id> --note
+      "<the choice>"` once (the hub approves every other run of the job at its current head),
+      then do d) and stop. If `repin` refuses, post a decision comment saying why, and stop.
+      Never answer with a command for the operator to paste (`/push`, `/merge`, a deploy
+      script): a ship run does those steps, and a run without `--ship` never pushes.
 
 1. **Check the job:** `$J get <id>`. Board and ZERO jobs both run. A job whose `targets` is
    empty is one of two kinds:
@@ -453,15 +465,22 @@ the target repo.
    step 0b), which re-pins or voids the approval.
 
 1. **Preflight, before anything mutates.** Take step 2's conductor claims first, so no other
-   thread can land on the default branch between this check and the push:
+   thread can land on the default branch between this check and the push. Read the SHA
+   production serves from the target's health route (the route `/deploy-wait` polls, usually
+   `https://<production domain>/api/health`, with the domain from the repo's docs), and pass it:
 
    ```bash
-   $J preflight <id> --target <t> --repo <target repo main checkout> --void
+   live=$(curl -fsS -m 15 <health url> | python3 -c 'import json, re, sys; d = json.load(sys.stdin); v = str(d.get("sha") or d.get("commit") or ""); print(v if re.fullmatch(r"[0-9a-fA-F]{7,40}", v) else "")')
+   $J preflight <id> --target <t> --repo <target repo main checkout> --void ${live:+--live-sha "$live"}
    ```
 
    It runs `git fetch`, refuses if the default branch has commits not on its upstream (another
    thread's work would ship too), and refuses if the job branch head does not have the same tree
-   as `approved_sha`. It compares trees because `/merge` squashes a multi-commit or wip branch,
+   as `approved_sha`. **Unpushed commits already in production do not refuse.** When the default
+   branch tip equals the live SHA, or is its ancestor, a ship deployed those commits and stopped
+   before its push. Preflight passes and its JSON carries a `notes` line saying GitHub needs a
+   sync. Say so in the result comment; step 5's `/push` sends them with the job. With no live
+   SHA (the route cannot be read, or carries none), preflight refuses unpushed commits as before. It compares trees because `/merge` squashes a multi-commit or wip branch,
    which gives it a new head commit with the same tree. On
    refusal, `--void` comments why and sets the run back to `committed`, which voids the
    approval. The job stays in In review. Sign off both verbs `--status incomplete`. **Stop.** Report the reasons to the operator.
@@ -539,7 +558,10 @@ the target repo.
    Either way, sign off both verbs `--status incomplete` and report the reasons. **Stop.**
 5. If the re-check passes, run the `/push` procedure from that repo. The push skill keeps its
    own final check (tree unchanged, range exactly what was reviewed) and still stops on
-   extras. Then sign off both verbs. In a background run, wait for the build, the deploy
+   extras. Commits that step 1's `notes` reported as already live are not extras: production
+   serves them, so `/push` pushes them with the job and lists them as already live in its
+   report. Any other commit beyond the job's is still an extra, and `/push` stops on it.
+   Then sign off both verbs. In a background run, wait for the build, the deploy
    script and the deploy check by SHA in this session (the Background mode wait rule), then
    do step 6 in the same turn. A deploy left running when the turn ends ships nothing.
 6. **Record the deploy:** `$J shipped <id> --target <t> --deployed-sha <sha>`. When every run is
@@ -764,6 +786,6 @@ would prompt, so an unattended run cannot stall on a question.
 
 `python3 <skill-dir>/assets/jobs.py --selftest` covers target parsing, the config template,
 claim-token reuse and concurrent creation, a stalled body read, default-branch resolution,
-the ship preflight and its re-check against a local git origin, and the `--source` filter.
+the ship preflight (with unpushed commits production already serves) and its re-check against a local git origin, and the `--source` filter.
 `bash <skill-dir>/assets/poll-selftest.sh` runs the poller against fakes: the pick filter
 (including untargeted jobs, the run folder a prompt's path picks, and the skip log), the stale and live lock, the at-most-once rule, the Telegram messages and the watchdog.

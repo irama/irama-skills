@@ -20,7 +20,7 @@
     jobs.py repos [--root DIR] [--dry-run]        report sibling git repos (PUT /api/jobs/repos);
                                                   outside a repo, --root defaults to $JOBS_REPOS_ROOT
     jobs.py claim-token ID                        print this machine's claim token for one job
-    jobs.py preflight ID --target T --repo PATH [--void] [--recheck]   ship preflight; --recheck before the push
+    jobs.py preflight ID --target T --repo PATH [--void] [--recheck] [--live-sha SHA]   ship preflight; --recheck before the push
     jobs.py data-scope --target T --repo PATH --base S --head S   on the box: paths boxd would refuse
                                                   for a data repo (ADR 0122), from data-repos.json
     jobs.py --selftest
@@ -714,15 +714,17 @@ def default_branch(repo):
     return "main"
 
 
-def preflight_check(repo, branch, approved_sha, fetch=True, recheck=False):
+def preflight_check(repo, branch, approved_sha, fetch=True, recheck=False, live_sha=None, notes=None):
     """Return a list of reasons the ship must not start; empty means go.
     Checks: the default branch has nothing unpushed, and the job branch head has the approved tree.
     Trees, not commits: /merge squashes a multi-commit or wip branch (reset --soft + a new commit),
     which changes the head SHA but keeps the tree the operator reviewed.
-    recheck=True (just before the push) skips the unpushed check: the merge made it true."""
+    recheck=True (just before the push) skips the unpushed check: the merge made it true.
+    live_sha is the SHA production serves. Unpushed commits it already contains (a ship that
+    deployed, then stopped before its push) do not refuse; a line in notes says GitHub needs them."""
     reasons = []
     if not recheck:
-        reasons += unpushed_reasons(repo, fetch)
+        reasons += unpushed_reasons(repo, fetch, live_sha, notes)
     head = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", check=False)
     if not head:
         reasons.append(f"branch {branch} not found in {repo}")
@@ -735,7 +737,7 @@ def preflight_check(repo, branch, approved_sha, fetch=True, recheck=False):
     return reasons
 
 
-def unpushed_reasons(repo, fetch):
+def unpushed_reasons(repo, fetch, live_sha=None, notes=None):
     reasons = []
     if fetch and git(repo, "fetch", "--quiet", "origin", check=False) is None:
         reasons.append("git fetch failed")
@@ -746,8 +748,23 @@ def unpushed_reasons(repo, fetch):
         reasons.append(f"cannot compare {default} with {upstream}")
     elif ahead:
         n = len(ahead.splitlines())
-        reasons.append(f"{default} is {n} commit(s) ahead of {upstream}: another thread's work would ship with this job")
+        live = live_sha and git(repo, "rev-parse", "--verify", "--quiet", f"{live_sha}^{{commit}}", check=False)
+        # The tip equals the live SHA or is its ancestor: every unpushed commit is already in production.
+        if live and git(repo, "merge-base", "--is-ancestor", default, live, check=False) is not None:
+            if notes is not None:
+                notes.append(f"{default} is {n} commit(s) ahead of {upstream}, all already live at {live[:12]}: "
+                             f"GitHub needs a sync, and /push sends them with this job")
+        else:
+            reasons.append(f"{default} is {n} commit(s) ahead of {upstream}: another thread's work would ship with this job"
+                           + (f" (production serves {live_sha[:12]}, which does not contain them)" if live_sha else ""))
     return reasons
+
+
+def live_sha_arg(v):
+    """--live-sha: a 7 to 40 character hex SHA, so a health route's value can never reach git as an option."""
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", v or ""):
+        raise argparse.ArgumentTypeError(f"not a 7 to 40 character hex SHA: {v!r}")
+    return v.lower()
 
 
 def cmd_preflight(a):
@@ -759,9 +776,13 @@ def cmd_preflight(a):
     if not run:
         die(f"JOB-{a.id} has no run for {a.target}", 1)
     reasons = [] if run["state"] == "approved" else [f"run state is {run['state']}, not approved"]
+    notes = []
     if not reasons:
-        reasons = preflight_check(a.repo, run["branch"], run.get("approved_sha"), recheck=a.recheck)
+        reasons = preflight_check(a.repo, run["branch"], run.get("approved_sha"), recheck=a.recheck,
+                                  live_sha=a.live_sha, notes=notes)
     result = {"ok": not reasons, "target": a.target, "branch": run["branch"], "reasons": reasons}
+    if notes:
+        result["notes"] = notes
     if reasons and a.void:
         body = "Ship preflight refused, nothing was merged or pushed:\n- " + "\n- ".join(reasons) + \
                "\nThe approval is voided. Re-approve once the cause is cleared."
@@ -1216,6 +1237,26 @@ def selftest():
         sh(repo, "commit", "--quiet", "--allow-empty", "-m", "someone else's work")
         r = preflight_check(repo, "job/1-x", approved)
         assert len(r) == 1 and "1 commit(s) ahead" in r[0], r
+        # Ahead of upstream but already live (a ship deployed, then stopped before its push): passes.
+        tip, notes = git(repo, "rev-parse", "main"), []
+        assert preflight_check(repo, "job/1-x", approved, live_sha=tip, notes=notes) == [], "ahead and live refused"
+        assert len(notes) == 1 and "1 commit(s) ahead" in notes[0] and "GitHub needs a sync" in notes[0], notes
+        assert preflight_check(repo, "job/1-x", approved, live_sha=tip[:8]) == [], "short live SHA refused"
+        later = git(repo, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "deployed later")
+        assert preflight_check(repo, "job/1-x", approved, live_sha=later) == [], "tip an ancestor of live refused"
+        # Ahead and not live still refuses: production serves the upstream, or a SHA this repo lacks.
+        notes = []
+        r = preflight_check(repo, "job/1-x", approved, live_sha=git(repo, "rev-parse", "main~1"), notes=notes)
+        assert len(r) == 1 and "1 commit(s) ahead" in r[0] and "does not contain them" in r[0] and not notes, r
+        r = preflight_check(repo, "job/1-x", approved, live_sha="f" * 40)
+        assert len(r) == 1 and "1 commit(s) ahead" in r[0], r
+        assert live_sha_arg("0057931A") == "0057931a"
+        for bad in ("--void", "abc", "g" * 8, "a" * 41):
+            try:
+                live_sha_arg(bad)
+                raise AssertionError(f"live SHA {bad!r} accepted")
+            except argparse.ArgumentTypeError:
+                pass
         assert preflight_check(repo, "job/1-x", approved, recheck=True) == [], "recheck skips unpushed"
         assert "tree of the approved SHA" in preflight_check(repo, "job/1-x", "0" * 40, recheck=True)[0]
         # /merge's squash: new head, same tree, still passes. A changed tree refuses.
@@ -1384,6 +1425,8 @@ def main():
     s.add_argument("--void", action="store_true")
     s.add_argument("--recheck", action="store_true",
                    help="just before the push: approval and SHA only, skip the unpushed check")
+    s.add_argument("--live-sha", type=live_sha_arg,
+                   help="the SHA production serves: unpushed commits it contains do not refuse")
     s.set_defaults(fn=cmd_preflight)
     s = sub.add_parser("data-scope", help="on the box: paths boxd would refuse for a data repo")
     s.add_argument("--target", required=True)
