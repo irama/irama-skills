@@ -8,7 +8,7 @@
 # one ship and one untargeted run at a time, and a dead run record pruned; the job time limit
 # (time_limit_s, clamped), the scheduled-job lane per template, the JOBS_POLLER_SOURCES filter and the
 # targeted slash job worktree (fetch, dirty main ignored, reuse on reply), and a card left
-# In progress moved to In review. Touches no hub, no
+# In progress moved to In review, and the CLI's background wait ceiling raised to the run's limit. Touches no hub, no
 # launchd or systemd, no real config. Runs on macOS and Linux.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -16,6 +16,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # A JOBS_DEFAULT_HOME from the caller's shell would run the untargeted job early.
 unset JOBS_DEFAULT_HOME
+# The run's wait ceiling defaults to its limit; a caller's own value would mask that.
+unset CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
 export HOME="$tmp/home" JOBS_POLLER_LOG="$tmp/log" JOBS_POLLER_STEP=1
 mkdir -p "$HOME/.config/jobs" "$tmp/skill/assets"
 py=$(command -v python3)
@@ -44,6 +46,7 @@ EOF
 cat >"$tmp/claude" <<'EOF'
 #!/usr/bin/env bash
 echo "claude $* @ $(pwd -P)" >>"$CALLS"
+echo "$2 ${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-unset}" >>"$CEILSEEN"
 [ -z "${ENVSEEN:-}" ] || env | cut -d= -f1 | sort | tr '\n' ' ' >>"$ENVSEEN"; echo >>"${ENVSEEN:-/dev/null}"
 sid=$(printf '%s\n' "$@" | grep -A1 -x -- --session-id | tail -1)
 mkdir -p "$HOME/.claude/projects/p" && echo '{"entrypoint":"sdk-cli"}' >"$HOME/.claude/projects/p/$sid.jsonl"
@@ -62,7 +65,7 @@ chmod +x "$tmp/claude" "$tmp/send.sh"
 printf 'CLAUDE_BIN=%q\nPYTHON3_BIN=%q\nSKILL_DIR=%q\nTELEGRAM_SEND=%q\nPOLLER_PATH=%q\n' \
   "$tmp/claude" "$py" "$tmp/skill" "$tmp/send.sh" "$PATH" >"$HOME/.config/jobs/poller.env"
 mkdir "$tmp/repo"
-export CALLS="$tmp/calls" SENT="$tmp/sent" FAKE_REPO="$tmp/repo"
+export CALLS="$tmp/calls" SENT="$tmp/sent" FAKE_REPO="$tmp/repo" CEILSEEN="$tmp/ceiling"
 lock="$HOME/.config/jobs/poller.lock"
 fail() { echo "poll selftest FAIL: $*" >&2; cat "$tmp/log" "$tmp/calls" >&2 2>/dev/null; exit 1; }
 # launchd runs poll.sh with macOS /bin/bash 3.2, not the bash 5 this test runs under.
@@ -108,6 +111,8 @@ grep -q '"entrypoint":"cli"' "$HOME"/.claude/projects/p/*.jsonl || fail "transcr
 repo_real=$(cd "$tmp/repo" && pwd -P)
 grep -q "JOB-3 --background .* @ $repo_real\$" "$tmp/calls" || fail "targeted job not run from its checkout"
 grep -q "^trust $repo_real\$" "$tmp/calls" || fail "run folder not trusted before the run"
+# A headless run waits for its background tasks (a deploy, a review) up to the run limit, not 10 minutes.
+grep -qx "/jobs JOB-3 --background 2700000" "$tmp/ceiling" || fail "backlog run wait ceiling is not its limit: $(cat "$tmp/ceiling")"
 
 # ii) The next tick does not start JOB-3 again; it takes JOB-5, then board job 6. Untargeted job 2 never starts.
 FAKE_COLUMN=backlog tick
@@ -237,6 +242,7 @@ echo '{"12": "tok"}' >"$HOME/.config/jobs/claims.json"
 : >"$tmp/sent"
 FAKE_STATE=approved tick
 grep -q "claude -p /jobs JOB-12 --background --ship .* @ $repo_real\$" "$tmp/calls" || fail "approved job 12 not shipped in its checkout"
+grep -qx "/jobs JOB-12 --background --ship 5400000" "$tmp/ceiling" || fail "ship run wait ceiling is not the 90-minute ship limit: $(cat "$tmp/ceiling")"
 grep -q 'JOB-13 ' "$tmp/calls" && fail "job without this machine's claim shipped"
 grep -q 'JOB-10 ' "$tmp/calls" && fail "backlog started before an approved ship"
 grep -q 'JOB-12 ship did not complete' "$tmp/sent" || fail "an unshipped run was not reported as incomplete"

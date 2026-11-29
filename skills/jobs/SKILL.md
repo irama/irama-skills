@@ -284,6 +284,26 @@ an untargeted prompt names, else from `$JOBS_DEFAULT_HOME` (below). Nobody is wa
 refusal and result goes on the card. `$J repos` and `$J repos --dry-run` find the checkouts
 through `JOBS_REPOS_ROOT`, which the poller exports.
 
+**Never end a turn while something you started still runs.** After a turn ends, `claude -p`
+waits for a background task only until its wait ceiling (10 idle minutes by default), then
+stops the task and exits. A ship run that ended its turn while its deploy script ran lost the
+session before the deploy finished, so nothing merged, pushed or recorded the ship. Every
+deploy, review, gate and build you start finishes inside the turn, in one of two ways:
+
+- **Wait in the foreground.** Run it with the Bash tool, no `run_in_background`, and
+  `timeout: 600000`. If it outlasts the timeout, the Bash tool moves it to the background: then
+  poll it as the next bullet says.
+- **Poll with Monitor.** Start it with `run_in_background`, then arm Monitor on a command that
+  exits on every end state (finished, failed, process gone). Re-arm it each time it expires,
+  until the task ends. Then do the next step in the same session.
+
+Start a review subagent with `run_in_background: false`. Never write a "Waiting on…" list in
+this mode: the house reply format's list does not apply, because nobody reads it until the
+run is gone. Write the result comment only when nothing you started still runs. The poller's
+watchdog (45 minutes, 90 for a ship) limits the whole run, and the poller raises the CLI's wait
+ceiling to that limit (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`). That setting is a backstop
+only.
+
 0. **Ship on approval (`--ship`).** The poller passes `--ship` when the operator has approved a
    run. Approving is the instruction to ship. Run the [Ship](#ship-for-each-approved-run)
    section for every `approved` run on the job, from the target repo, with all its checks
@@ -472,6 +492,8 @@ the target repo.
       commit there, and fast-forward the job branch to it (`git merge --ff-only`).
    b) Run the repo's gate once, then a fresh review of the fix (`adversarial-reviewer`, or
       Codex scoped `--commit <fix-sha>`). This review always runs, whatever the severity.
+      Wait for the gate and every review in this session, as the
+      [Background mode](#background-mode-jobs-job-id---background) wait rule says.
    c) If that review finds more, fix it and go back to b). Stop the loop after three fix
       rounds: three rounds of findings say the approach is the problem, which is directional.
    d) When the gate passes, the review is clean, and no fix crossed the
@@ -517,7 +539,9 @@ the target repo.
    Either way, sign off both verbs `--status incomplete` and report the reasons. **Stop.**
 5. If the re-check passes, run the `/push` procedure from that repo. The push skill keeps its
    own final check (tree unchanged, range exactly what was reviewed) and still stops on
-   extras. Then sign off both verbs.
+   extras. Then sign off both verbs. In a background run, wait for the build, the deploy
+   script and the deploy check by SHA in this session (the Background mode wait rule), then
+   do step 6 in the same turn. A deploy left running when the turn ends ships nothing.
 6. **Record the deploy:** `$J shipped <id> --target <t> --deployed-sha <sha>`. When every run is
    shipped, `$J patch <id> --column done`. A failed ship is `$J run <id> --target <t> --state
    failed` plus a comment, and the job stays in In review.

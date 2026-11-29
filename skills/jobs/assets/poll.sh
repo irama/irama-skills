@@ -225,6 +225,10 @@ print((json.load(sys.stdin)["data"].get("prompt") or "").lstrip()[:200].replace(
       log "JOB-$id denies ${#denied[@]} tools"
     fi
   fi
+  # After a turn ends, `claude -p` stops a still-running background task (a deploy, a review) once
+  # it has idled 10 minutes, and exits. Let it wait up to the watchdog limit instead. The skill
+  # forbids ending a turn while anything runs; this only backs that rule up.
+  export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-$((LIMIT * 1000))}"
   set -m
   "$CLAUDE_BIN" -p "/jobs JOB-$id --background${ship:+ --ship}" --session-id "$sid" \
     ${note[@]+"${note[@]}"} "${mode[@]}" >>"$LOG" 2>&1 &
