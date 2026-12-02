@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, or remove, the launchd agent that runs poll.sh every 60 s.
+# Install, or remove, the launchd agent that runs poll.sh every 900 s.
 #
 #   install-poller.sh [--repos-root DIR] [--default-home DIR] [--sources VAL] [--dry-run]   install and load
 #   install-poller.sh --uninstall [--dry-run]          unload and delete
@@ -7,12 +7,14 @@
 # Install resolves the absolute paths of claude, python3 and this skill from the current
 # shell, because launchd gives poll.sh no login-shell PATH. It writes them to
 # ~/.config/jobs/poller.env (mode 600), writes ~/Library/LaunchAgents/org.<user>.jobs-poller.plist
-# (StartInterval 60, RunAtLoad true, AbandonProcessGroup true so a tick's detached runs outlive
+# (StartInterval 900, RunAtLoad true, AbandonProcessGroup true so a tick's detached runs outlive
 # the tick) and loads it. --dry-run prints both files and writes nothing.
 # --default-home DIR is where a ZERO job with no target runs (JOBS_DEFAULT_HOME). Without it,
 # the value already in poller.env is kept, else $JOBS_DEFAULT_HOME from this shell.
 # --sources VAL sets JOBS_POLLER_SOURCES (the source filter, for example !schedule); an empty VAL
 # clears it. Without it, the filter is carried over the same way.
+# JOBS_SYNC_COMMAND (optional, from this shell or poller.env) is the command a tick starts when
+# the hub has a Sync now press waiting. A reinstall keeps the value already in poller.env.
 # It never changes the Mac's sleep or Energy settings.
 set -euo pipefail
 
@@ -31,6 +33,9 @@ sources="${prev_sources:-${JOBS_POLLER_SOURCES:-}}"
 prev_skip=$( [ -f "$CONF" ] && . "$CONF" 2>/dev/null; printf '%s' "${POLLER_SKIP_PROMPTS:-}")
 # shellcheck disable=SC1090
 prev_convo=$( [ -f "$CONF" ] && . "$CONF" 2>/dev/null; printf '%s' "${POLLER_CONVO_URL:-}")
+# shellcheck disable=SC1090
+prev_sync=$( [ -f "$CONF" ] && . "$CONF" 2>/dev/null; printf '%s' "${JOBS_SYNC_COMMAND:-}")
+sync_cmd="${prev_sync:-${JOBS_SYNC_COMMAND:-}}"
 mode=install dry=0 repos_root="" default_home="${prev_home:-${JOBS_DEFAULT_HOME:-}}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,7 +44,7 @@ while [ $# -gt 0 ]; do
     --repos-root) repos_root="${2:?--repos-root needs a folder}"; shift ;;
     --default-home) default_home="${2:?--default-home needs a folder}"; shift ;;
     --sources) sources="${2?--sources needs a value (empty clears it)}"; shift ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -82,6 +87,7 @@ env_body=$(
   printf 'JOBS_REPOS_ROOT=%q\n' "$repos_root"
   printf 'JOBS_DEFAULT_HOME=%q\n' "$default_home"
   printf 'POLLER_PATH=%q\n' "$PATH"
+  [ -z "$sync_cmd" ] || printf 'JOBS_SYNC_COMMAND=%q\n' "$sync_cmd"
   [ -z "$sources" ] || printf 'JOBS_POLLER_SOURCES=%q\n' "$sources"
   # The calendar prep runs on the box, never here (it needs the box's Convo client). A reinstall
   # keeps the operator's own skip list and adds /convo-prep to it.
@@ -102,7 +108,7 @@ plist_body=$(cat <<EOF
     <string>/bin/bash</string>
     <string>$SKILL_DIR/assets/poll.sh</string>
   </array>
-  <key>StartInterval</key><integer>60</integer>
+  <key>StartInterval</key><integer>900</integer>
   <key>RunAtLoad</key><true/>
   <key>AbandonProcessGroup</key><true/>
   <key>StandardOutPath</key><string>$LOG</string>

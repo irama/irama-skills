@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, or remove, the systemd user timer that runs poll.sh every 60 s (Linux).
+# Install, or remove, the systemd user timer that runs poll.sh every 900 s (Linux).
 #
 #   install-poller-linux.sh [--env-file FILE] [--repos-root DIR] [--default-home DIR] [--dry-run]
 #   install-poller-linux.sh --uninstall [--dry-run]
@@ -11,6 +11,8 @@
 # JOBS_REPOS_READONLY), so none of them lives in this repo. It writes jobs-poller.service and
 # jobs-poller.timer under ~/.config/systemd/user and enables the timer. --dry-run prints the
 # three files and writes nothing.
+# JOBS_SYNC_COMMAND (optional, from this shell, poller.env or FILE) is the command a tick starts
+# when the hub has a Sync now press waiting. A reinstall keeps the value already in poller.env.
 # The timer runs only while the user's systemd manager does: for a user who is never logged in,
 # root must run `loginctl enable-linger <user>` once.
 set -euo pipefail
@@ -21,6 +23,9 @@ SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 
 # shellcheck disable=SC1090
 prev_home=$( [ -f "$CONF" ] && . "$CONF" 2>/dev/null; printf '%s' "${JOBS_DEFAULT_HOME:-}")
+# shellcheck disable=SC1090
+prev_sync=$( [ -f "$CONF" ] && . "$CONF" 2>/dev/null; printf '%s' "${JOBS_SYNC_COMMAND:-}")
+sync_cmd="${prev_sync:-${JOBS_SYNC_COMMAND:-}}"
 mode=install dry=0 repos_root="" env_file="" default_home="${prev_home:-${JOBS_DEFAULT_HOME:-}}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +34,7 @@ while [ $# -gt 0 ]; do
     --env-file) env_file="${2:?--env-file needs a file}"; shift ;;
     --repos-root) repos_root="${2:?--repos-root needs a folder}"; shift ;;
     --default-home) default_home="${2:?--default-home needs a folder}"; shift ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -72,11 +77,12 @@ env_body=$(
   printf 'JOBS_REPOS_ROOT=%q\n' "$repos_root"
   printf 'JOBS_DEFAULT_HOME=%q\n' "$default_home"
   printf 'POLLER_PATH=%q\n' "$PATH"
+  [ -z "$sync_cmd" ] || printf 'JOBS_SYNC_COMMAND=%q\n' "$sync_cmd"
   [ -z "$env_file" ] || cat "$env_file"
 )
 # Type=oneshot: the tick picks, starts each run detached, and exits. KillMode=process keeps the
 # detached runs alive when the tick ends (each run has its own 45 or 90 minute watchdog). The
-# timer fires 10 s after it starts (boot or enable), then 60 s after each tick ends.
+# timer fires 10 s after it starts (boot or enable), then 900 s after each tick ends.
 # Quote the path for systemd: double quotes, with \ " and % escaped (% is a specifier).
 unit_path=$(printf '%s' "$SKILL_DIR/assets/poll.sh" | sed 's/[\\"]/\\&/g; s/%/%%/g')
 service_body="[Unit]
@@ -88,11 +94,11 @@ TimeoutStartSec=infinity
 KillMode=process
 ExecStart=/bin/bash \"$unit_path\""
 timer_body="[Unit]
-Description=Run the /jobs board poller every 60 s
+Description=Run the /jobs board poller every 900 s
 
 [Timer]
 OnActiveSec=10
-OnUnitInactiveSec=60
+OnUnitInactiveSec=900
 AccuracySec=5
 
 [Install]
