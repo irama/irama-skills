@@ -238,11 +238,15 @@ def _owner_is_live(owner, stale_hours=None):
 
 
 def _git_common_dir(repo):
-    res = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute",
-                          "--git-common-dir"], capture_output=True, text=True)
+    # No --path-format=absolute: a git older than 2.31 echoes the flag back as a line of
+    # output and exits 0, and the lock folder then lands inside the repo as a literal
+    # "--path-format=absolute\n.git" directory that leaves the checkout dirty, so ci-gate
+    # stops attesting pushes from it. The plain form works on every git; resolve it here.
+    res = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"],
+                         capture_output=True, text=True)
     if res.returncode != 0:
         return None
-    return res.stdout.strip()
+    return os.path.abspath(os.path.join(repo, res.stdout.strip()))
 
 
 def _flock(repo, name, wait_seconds):
