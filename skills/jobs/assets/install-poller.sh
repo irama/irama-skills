@@ -15,6 +15,9 @@
 # clears it. Without it, the filter is carried over the same way.
 # JOBS_SYNC_COMMAND (optional, from this shell or poller.env) is the command a tick starts when
 # the hub has a Sync now press waiting. A reinstall keeps the value already in poller.env.
+# On macOS, point it at the sync's own launchd agent (launchctl kickstart gui/<uid>/<label>),
+# not the sync script itself: macOS grants Google Drive access per launchd program, and this
+# poller's program is bash, so a sync started from here hangs on its first Drive write.
 # It never changes the Mac's sleep or Energy settings.
 set -euo pipefail
 
