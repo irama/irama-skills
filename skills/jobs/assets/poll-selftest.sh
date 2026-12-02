@@ -1052,4 +1052,44 @@ cp "$tmp/xa-ok" "$tmp/xa"
 : >"$XALOG"
 FAKE_DONE=2 tick
 [ "$(wc -l <"$XALOG" | tr -d ' ')" = 1 ] || fail "the retry did not post once: $(cat "$XALOG")"
+# Sync now: JOBS_SYNC_COMMAND unset makes no hub call; pending starts the command once; not
+# pending and a hub error start nothing, and the tick carries on after the error.
+cat >"$tmp/skill/assets/jobs.py" <<'EOF'
+import json, os, sys
+open(os.environ["CALLS"], "a").write(" ".join(sys.argv[1:]) + "\n")
+if sys.argv[1] == "sync-pending":
+    m = os.environ.get("FAKE_SYNC", "false")
+    if m == "err":
+        sys.exit(1)
+    print(m)
+elif sys.argv[1] in ("list", "repos"):
+    print(json.dumps({"jobs": [], "repos": [], "next_cursor": None}))
+EOF
+sync_ran="$tmp/sync-ran"
+export SYNC_RAN="$sync_ran"
+: >"$CALLS"; rm -f "$sync_ran"
+FAKE_SYNC=true tick
+grep -q '^sync-pending' "$CALLS" && fail "sync-pending called with JOBS_SYNC_COMMAND unset"
+printf 'JOBS_SYNC_COMMAND=%q\n' 'echo ran >>"$SYNC_RAN"' >>"$HOME/.config/jobs/poller.env"
+FAKE_SYNC=false tick
+grep -q '^sync-pending' "$CALLS" || fail "sync-pending not called with the command set"
+[ ! -e "$sync_ran" ] || fail "command started with nothing pending"
+FAKE_SYNC=true tick
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$sync_ran" ] && break; sleep 0.2; done
+[ "$(wc -l <"$sync_ran" | tr -d ' ')" = 1 ] || fail "pending did not start the command once"
+: >"$CALLS"
+FAKE_SYNC=err tick
+[ "$(wc -l <"$sync_ran" | tr -d ' ')" = 1 ] || fail "a hub error started the command"
+grep -q "could not read the sync request; carrying on" "$tmp/log" || fail "hub error not logged"
+grep -q '^list ' "$CALLS" || fail "the tick did not carry on after a hub error"
+
+# A reinstall keeps JOBS_SYNC_COMMAND already in poller.env and uses a 900 s interval.
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\n' >"$tmp/bin/claude"; chmod +x "$tmp/bin/claude"
+out=$(PATH="$tmp/bin:$PATH" JOBS_SYNC_COMMAND='' bash "$here/install-poller.sh" --dry-run --repos-root "$tmp" 2>/dev/null)
+printf '%s\n' "$out" | grep -q '^JOBS_SYNC_COMMAND=' || fail "reinstall dropped JOBS_SYNC_COMMAND"
+printf '%s\n' "$out" | grep -q '<integer>900</integer>' || fail "mac interval is not 900"
+out=$(PATH="$tmp/bin:$PATH" JOBS_SYNC_COMMAND='' bash "$here/install-poller-linux.sh" --dry-run --repos-root "$tmp" 2>/dev/null)
+printf '%s\n' "$out" | grep -q '^JOBS_SYNC_COMMAND=' || fail "linux reinstall dropped JOBS_SYNC_COMMAND"
+printf '%s\n' "$out" | grep -q 'OnUnitInactiveSec=900' || fail "linux interval is not 900"
 echo "poll.sh selftest: ok"

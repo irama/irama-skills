@@ -26,6 +26,7 @@ class FakeHub:
 
     def __init__(self):
         self.requests = []
+        self.body = b"{}"
         hub = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -35,7 +36,7 @@ class FakeHub:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(hub.body)
 
             do_GET = do_PUT = do_POST = do_PATCH = _answer
 
@@ -81,6 +82,21 @@ class Base(unittest.TestCase):
     def jobs(self, *args, cwd=None, **env):
         return subprocess.run([sys.executable, str(JOBS), *args], cwd=cwd or self.tmp,
                               env={**self.env, **env}, capture_output=True, text=True)
+
+
+class SyncPending(Base):
+    def test_true_false_and_a_bad_body(self):
+        for body, out, rc in ((b'{"data":{"pending":true}}', "true", 0),
+                              (b'{"data":{"pending":false}}', "false", 0),
+                              (b"{}", "", 1)):
+            self.hub.body = body
+            r = self.jobs("sync-pending")
+            self.assertEqual((r.stdout.strip(), r.returncode), (out, rc), r.stderr)
+        self.assertEqual({q[:2] for q in self.hub.requests}, {("GET", "/api/jobs/sync-request")})
+
+    def test_unreachable_hub_exits_1(self):
+        r = self.jobs("sync-pending", JOBS_BASE_URL="http://127.0.0.1:1")
+        self.assertEqual((r.stdout, r.returncode), ("", 1))
 
 
 class ReposReadonly(Base):

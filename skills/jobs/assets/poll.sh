@@ -41,6 +41,9 @@
 #   POLLER_SKIP_LOCAL=1       never pick a job with a local/* target, likewise
 #   POLLER_SKIP_PROMPTS=<p>   never pick a job whose prompt starts with one of these comma-separated
 #                             prefixes, likewise ("/apply-for-job": the run needs Google Drive)
+#   JOBS_SYNC_COMMAND=<cmd>   when set, each tick asks the hub (jobs.py sync-pending) whether a
+#                             Sync now press is waiting and starts <cmd> detached if so; the
+#                             command claims the press itself. Unset: no hub call.
 #   JOBS_POLLER_SOURCES=<s>   start only Backlog jobs whose source is listed (comma-separated); a
 #                             "!" entry leaves that source instead: "schedule" takes only scheduled
 #                             jobs, "!schedule" takes all but them. Reply and ship runs of jobs this
@@ -422,6 +425,21 @@ pid_tmp="$LOCK/pid.$$"
 echo $$ >"$pid_tmp"
 mv "$pid_tmp" "$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
+
+# ── Sync now ─────────────────────────────────────────────────────────────────
+# With JOBS_SYNC_COMMAND set, ask the hub whether a Sync now press is waiting and start the
+# command detached when it is. The poller marks nothing: the command claims the press itself.
+# Unset means no hub call. A failed read logs and the tick carries on.
+if [ -n "${JOBS_SYNC_COMMAND:-}" ]; then
+  if sp=$("${J[@]}" sync-pending 2>/dev/null); then
+    if [ "$sp" = true ]; then
+      log "sync requested; starting JOBS_SYNC_COMMAND"
+      (bash -c "$JOBS_SYNC_COMMAND" </dev/null >>"$LOG" 2>&1 &)
+    fi
+  else
+    log "could not read the sync request; carrying on"
+  fi
+fi
 
 # ── Pick ─────────────────────────────────────────────────────────────────────
 touch "$TRIED" "$SKIPPED" "$OWNED"
