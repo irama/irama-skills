@@ -698,8 +698,25 @@ def cmd_note(args):
     return 0
 
 
+def _exclude_scratch(run_dir):
+    """Keep the run dir out of `git status`. An untracked .scratch/ makes the checkout dirty,
+    and ci-gate then refuses to attest any push from it, so main reads "ungated" on the hub.
+    The local exclude file is never committed, so this works in any repo whatever its
+    .gitignore says. Best effort: a run dir outside a repo is left alone."""
+    probe = os.path.join(run_dir, ".probe")
+    if subprocess.run(["git", "-C", run_dir, "check-ignore", "-q", probe]).returncode == 0:
+        return
+    common = _git_common_dir(run_dir)
+    if not common:
+        return
+    os.makedirs(os.path.join(common, "info"), exist_ok=True)
+    with open(os.path.join(common, "info", "exclude"), "a") as f:
+        f.write("\n.scratch/\n")
+
+
 def cmd_init(args):
     os.makedirs(args.run_dir, exist_ok=True)
+    _exclude_scratch(args.run_dir)
     os.makedirs(os.path.join(args.run_dir, "handoffs"), exist_ok=True)
     if os.path.exists(_state_path(args.run_dir)):
         state = load_state(args.run_dir)
