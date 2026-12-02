@@ -305,6 +305,17 @@ def cmd_repos(a):
 # ── API commands ────────────────────────────────────────────────────────────
 
 
+def cmd_sync_pending(_a):
+    """Print true or false: is a Sync now press waiting? Any failure exits 1 and prints nothing."""
+    status, payload = api("GET", "/api/jobs/sync-request")
+    pending = payload.get("data", {}).get("pending") if status == 200 and isinstance(payload.get("data"), dict) else None
+    if not isinstance(pending, bool):
+        print(f"sync-request: status {status}", file=sys.stderr)
+        return 1
+    print("true" if pending else "false")
+    return 0
+
+
 def cmd_list(a):
     q = {}
     if a.column:
@@ -1350,6 +1361,7 @@ def main():
     p = argparse.ArgumentParser(prog="jobs.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("here").set_defaults(fn=cmd_here)
+    sub.add_parser("sync-pending", help="true or false: a Sync now press is waiting").set_defaults(fn=cmd_sync_pending)
     s = sub.add_parser("list")
     s.add_argument("--column", choices=["backlog", "in_progress", "in_review", "done"])
     s.add_argument("--target")
