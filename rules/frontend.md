@@ -40,6 +40,15 @@ edit and delete, or it names why one does not apply.
 - **Check before calling a page done:** for each element on it, find the add, the edit and the
   delete without reading code. A missing one is a defect, not a follow-up.
 
+## No left border as a UI effect
+
+**Never use a left border, left bar or left-edge accent to mark state or emphasis** (selected,
+active, focused, callout, card accent). This covers `border-l-*`, a `before:`/`after:` strip on
+the left edge and an inset `box-shadow` on the left. Show the state another way: a fill, a full
+ring or outline, an icon, or a text label. A left border that only divides two panes is layout,
+not an effect, and is allowed. Only the user can override this rule, for a named case (2026-12-02,
+a multi-select feature shipped a 3 px left bar on selected rows).
+
 ## Cursor affordance
 
 **The cursor says what a click will do.** Pick from this table, and nothing else:
