@@ -44,8 +44,10 @@ def recent_handoffs(root):
             except OSError:
                 continue
             stem = os.path.splitext(name)[0].lower()
+            # Digits (dates) and one shared common word are not evidence: "2026"
+            # and "agent" once blocked unrelated options three times in a row.
             tokens = {t for t in re.split(r"[^a-z0-9]+", stem)
-                      if len(t) > 3 and t not in STOPWORDS}
+                      if len(t) > 3 and t not in STOPWORDS and not t.isdigit()}
             if tokens:
                 out.append((os.path.join(sub, name), tokens))
     return out
@@ -55,7 +57,10 @@ def options_block(text):
     """Just the numbered options section, or '' if there isn't one."""
     m = re.search(r"###\s*Next steps for us.*?$(.*)", text,
                   re.IGNORECASE | re.MULTILINE | re.DOTALL)
-    return m.group(1) if m else ""
+    if not m:
+        return ""
+    # Option lines only, never the prose under the list.
+    return "\n".join(l for l in m.group(1).splitlines() if re.match(r"\s*\d+[.)]\s", l))
 
 
 def last_assistant_text(transcript_path):
@@ -99,7 +104,8 @@ def main():
 
     for path, tokens in handoffs:
         hits = sorted(t for t in tokens if re.search(r"\b%s\b" % re.escape(t), low))
-        if hits:
+        # Most of the handoff's name must appear, never a single word of it.
+        if len(hits) >= max(2, (len(tokens) + 1) // 2) or hits == sorted(tokens):
             print(json.dumps({
                 "decision": "block",
                 "reason": (
