@@ -43,6 +43,11 @@ def recent_handoffs(root):
                     continue
             except OSError:
                 continue
+            # A fresh worktree gives every file today's mtime, so a date in the name wins.
+            # One day of slack covers a handoff written just before midnight.
+            dated = re.match(r"\d{4}-\d{2}-\d{2}", name)
+            if dated and dated.group() < time.strftime("%Y-%m-%d", time.localtime(cutoff - 86400)):
+                continue
             stem = os.path.splitext(name)[0].lower()
             # Digits (dates) and one shared common word are not evidence: "2026"
             # and "agent" once blocked unrelated options three times in a row.
