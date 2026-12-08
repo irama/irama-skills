@@ -74,4 +74,12 @@ Finish with a one-line-per-verb read-out — what ran, what it did, what was ski
 
 Then the deploy's actual state — confirmed live, or still building, or failed. Never report a deploy as done on the strength of the push alone.
 
-**Under Orca, write this report before `/prune` removes this thread's own worktree.** That removal (prune step 8) closes the chat, and nothing after it is shown.
+**The report is the last thing in the turn, with no tool call after it.** Orca folds everything
+written before a turn's final message into a collapsed "Worked for…" line. A report followed by one
+more command is hidden, and the thread seems to end on whatever came after it (2026-12-08). So run
+every command first, `/prune` step 8 included, then write the report once.
+
+**Its state line is `### Flushed`, and its first sentence says the work is live and the chat is safe
+to close.** This holds when Orca refuses to remove this thread's own worktree: name the leftover
+folder in one line. Use a lesser verb only when a verb the flush needed did not finish, and say which.
+After the report, a background listener that stops gets no reply.
