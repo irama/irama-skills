@@ -166,3 +166,38 @@ that all read "Peak State Books" make history useless.
   with the page, so the title adds no second query.
 - **Check before calling a route done:** open it and read the tab title. A title equal to another
   page's title, or to the bare app name, is a defect.
+
+## Every page prints as a document
+
+**Every app ships print styles from its first page, and every print (⌘P, Save as PDF) reads as a
+document, never as a picture of the screen.** (2026-12-09: an action printed as a cut-off lightbox
+in grey text, without its metadata, saved as `Action _ <App>.pdf`.)
+
+- **No UI.** No sidebar, toolbar, toast, floating button, backdrop, card border, shadow or edit
+  control. Leave buttons out by default, and keep one only when its label is content (a chosen
+  priority, a due date, a file name).
+- **Only what the URL names.** With a lightbox or drawer open, print the topmost one and nothing
+  behind it.
+- **Say what it is.** Out of context a bare title means nothing: prefix the heading with its type
+  (`Action: …`, `Invoice: …`) and keep a status mark such as the checkbox.
+- **All of it.** Every field of the record prints, metadata included, wherever the screen was
+  scrolled to. Truncated text, "Show more" and `<details>` print in full. Empty sections and
+  "Add a…" prompts do not print.
+- **It runs on from page to page.** Every scroller and every box around one loses its fixed height,
+  `max-height` and `overflow`. Keep a heading with the text under it, and do not split a row or an
+  image. No blank last page, and nothing past the right edge.
+- **Ink on white in both themes.** Re-declare the colour tokens in `@media print` and switch
+  `dark:` utilities off (Tailwind 4: wrap the `dark` variant in `@media not print`). Browsers drop
+  backgrounds, so a meaning carried by a colour (a priority dot) prints as text.
+- **The file name names the thing.** The browser suggests `document.title`. An open record sets the
+  title (see the rule above). On `beforeprint`, swap it for `<Type>_<Short-name>_<App-Name>`, with
+  hyphens inside each part, filler words dropped and the name cut at about 60 characters. On
+  `afterprint`, put it back.
+
+Do it once, globally: one unlayered `@media print` block, one small client component that listens
+for `beforeprint` and `afterprint`, and a `data-print` attribute for the exceptions. Not a print
+stylesheet per page. Paper is about 670 to 790 px wide, so a heading that is hidden below a
+breakpoint must come back in print.
+
+**Check before calling a page or a lightbox done:** make the PDF in the dark theme with content
+longer than one page (Playwright `page.pdf()` fires `beforeprint`), and look at every page of it.
