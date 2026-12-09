@@ -71,7 +71,7 @@ the first and hide it. Key the claim to the topic:
 common="$(git rev-parse --path-format=absolute --git-common-dir)"
 REPO="$(basename "$([ "$(basename "$common")" = .git ] && dirname "$common" || echo "$common")")"
 reg=<skill-dir>/../threads/assets/register.py
-KEY="$REPO:to-driver:<topic-slug>"   # kebab-case, names the work: watch-dashboard, likelihood-round-v13
+KEY="${REPO}:to-driver:<topic-slug>"   # kebab-case, names the work: watch-dashboard, likelihood-round-v13
 [ -f "$reg" ] && python3 "$reg" claim "$KEY" --note "<one line: what is being planned>"
 ```
 
