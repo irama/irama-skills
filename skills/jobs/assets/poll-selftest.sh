@@ -137,6 +137,22 @@ tick
 [ "$(wc -l <"$tmp/calls")" = "$before" ] || fail "tick ran under a live lock"
 rm -rf "$lock"
 
+# iii-b) A tick that cannot write exits 75 with one stderr line and touches nothing else.
+# A directory at the probe path makes the probe write fail, even as root.
+mkdir "$HOME/.config/jobs/.write-probe"
+before=$(wc -l <"$tmp/calls")
+logbefore=$(wc -l <"$tmp/log")
+rc=0; bash "$here/poll.sh" 2>"$tmp/err" >/dev/null || rc=$?
+[ "$rc" = 75 ] || fail "unwritable tick exited $rc, not 75"
+[ "$(wc -l <"$tmp/err" | tr -d ' ')" = 1 ] || fail "unwritable tick did not print exactly one stderr line"
+[ "$(wc -l <"$tmp/calls")" = "$before" ] || fail "unwritable tick made a call"
+[ "$(wc -l <"$tmp/log")" = "$logbefore" ] || fail "unwritable tick wrote the log"
+[ ! -e "$lock" ] || fail "unwritable tick took the lock"
+rmdir "$HOME/.config/jobs/.write-probe"
+[ ! -e "$HOME/.config/jobs/.write-probe" ] || fail "probe path left behind"
+tick
+[ ! -e "$HOME/.config/jobs/.write-probe" ] || fail "a good tick left the probe file"
+
 # iv) The watchdog kills a run past the limit and comments on the card.
 : >"$HOME/.config/jobs/poller-tried"
 # The card was left In progress, so it moves to In review: it waits on the operator, not a lane.
