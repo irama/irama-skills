@@ -126,7 +126,7 @@ python3 <skill-dir>/driver_state.py lock "$RUN_DIR" || exit 1   # refuses if thi
 # The register scopes keys by the COMMON git dir, so every worktree of one repo
 # answers with the same name. --show-toplevel would give a per-worktree name and
 # two runs would never see each other.
-common="$(git rev-parse --path-format=absolute --git-common-dir)"
+common="$(cd "$(git rev-parse --git-common-dir)" && pwd)"   # no --path-format: git <2.31 echoes it back
 REPO="$(basename "$([ "$(basename "$common")" = .git ] && dirname "$common" || echo "$common")")"
 reg=<skill-dir>/../threads/assets/register.py
 [ -f "$reg" ] && python3 "$reg" claim "$REPO:driver:$RUN_ID" --note "<run label> — N tickets"
