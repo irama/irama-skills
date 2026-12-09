@@ -409,7 +409,7 @@ fi
 # bytes (an empty write succeeds on a full disk), then exit 75 (EX_TEMPFAIL) so systemd marks the
 # unit failed. stderr goes to the journal even when the log file cannot be written, so not log().
 probe="$CFG_DIR/.write-probe"
-if ! date +%s >"$probe" 2>/dev/null || [ ! -s "$probe" ]; then
+if ! { date +%s >"$probe"; } 2>/dev/null || [ ! -s "$probe" ]; then
   echo "jobs-poller: cannot write to $CFG_DIR, exiting 75" >&2
   rm -f "$probe" 2>/dev/null
   exit 75
