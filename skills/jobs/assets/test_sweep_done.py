@@ -48,16 +48,21 @@ with tempfile.TemporaryDirectory() as t:
     g(wt[8], "add", "m")
     g(wt[8], "commit", "-q", "-m", "M")
     g(repo, "merge", "-q", "--ff-only", "job/8-x")
+    # showUntrackedFiles=no must not hide an untracked file (job 2 is dirty), and a hand-made worktree stays.
+    g(repo, "config", "status.showUntrackedFiles", "no")
+    wt[9] = os.path.join(t, "elsewhere-9")
+    g(repo, "worktree", "add", "-q", "-b", "job/9-x", wt[9], "main")
     runs = os.path.join(t, "runs")
     os.makedirs(runs)
     open(os.path.join(runs, "5.json"), "w").write("{}")  # live run on job 5
     col = lambda i, c, **k: dict(id=i, column=c, **k)  # noqa: E731
     done = {"jobs": [col(1, "done"), col(2, "done"), col(3, "done"), col(4, "done", awaiting=True), col(5, "done"),
-                     col(6, "done"), col(7, "done"), col(8, "done")]}
+                     col(6, "done"), col(7, "done"), col(8, "done"), col(9, "done")]}
     awaiting = {"jobs": [col(4, "done", awaiting=True)]}
+    S.is_live = lambda p: False  # no real sessions in a synthetic repo
     S.sweep(done, awaiting, {"repos": [{"path": repo}, {"path": repo}]}, runs)
     gone = {1, 6, 8}
-    for i in range(1, 9):
+    for i in range(1, 10):
         exists = os.path.isdir(wt[i])
         has_branch = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", f"refs/heads/job/{i}-x"],
                                     capture_output=True).returncode == 0
