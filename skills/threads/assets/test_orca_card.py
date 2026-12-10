@@ -50,6 +50,16 @@ check("orca failure never raises", OC.rename_if_automatic("/p", "n", lambda a: 1
 t = OC.topic("fix the very long running thing that keeps going on")
 check("topic <= 30 at a word", len(t) <= 30 and t == "fix the very long running")
 
+# the selector uses the worktree root, found by walking up to .git (file or folder)
+root = tmp / "wt"
+(root / "sub" / "deep").mkdir(parents=True)
+(root / ".git").write_text("gitdir: x")
+check("subfolder resolves to the root", OC.worktree_root(str(root / "sub" / "deep")) == str(root.resolve()))
+calls.clear()
+OC.set_status(str(root / "sub"), "completed", fake("automatic"))
+check("set uses path:<root>", calls and calls[-1][3] == f"path:{root.resolve()}")
+check("no .git above: path unchanged", OC.worktree_root(str(tmp)) == str(tmp.resolve()))
+
 # stop: status call only when it changes
 spawned = []
 sp = lambda *a: spawned.append(a)
@@ -57,9 +67,13 @@ OC.on_claim("s1", "app", "build the thing", "/wt", spawner=sp, env=ENV)
 check("claim spawns a rename", spawned == [("rename", "/wt", "app · build the thing")])
 spawned.clear()
 check("first stop sets in-progress", OC.on_stop("s1", "/wt", sp, ENV) == "in-progress" and len(spawned) == 1)
+check("state not written before the set succeeds", OC.read_state("s1").get("orca") is None
+      and spawned[-1] == ("status", "/wt", "in-progress", "s1"))
+OC.write_state("s1", orca="in-progress")  # what the child does on success
 check("unchanged stop makes no call", OC.on_stop("s1", "/wt", sp, ENV) is None and len(spawned) == 1)
 OC.on_signoff("s1", "waiting-on-user")
 check("waiting-on-user sets in-review", OC.on_stop("s1", "/wt", sp, ENV) == "in-review" and len(spawned) == 2)
+OC.write_state("s1", orca="in-review")
 OC.on_signoff("s1", "done")
 check("back to in-progress", OC.on_stop("s1", "/wt", sp, ENV) == "in-progress")
 OC.write_state("s1", orca="completed")
@@ -82,9 +96,12 @@ dt = time.perf_counter() - t0
 print(f"hook wall time {dt * 1000:.0f} ms (includes interpreter start)")
 check("hook returns before the slow orca (< 1 s)", dt < 1.0)
 check("hook recorded in-review", OC.read_state("s3").get("orca") == "in-review")
-# in-process cost of the hook body, the part under our control
+# the real spawn against a slow orca on PATH: on_stop must return in under 50 ms
+os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
+os.environ["ORCA_AGENT_SESSION_ID"] = "x"
+OC.write_state("s4", claim="waiting-on-user")
 t0 = time.perf_counter()
-OC.on_stop("s4", "/wt", lambda *a: None, ENV)
-check("hook body < 50 ms", time.perf_counter() - t0 < 0.05)
+OC.on_stop("s4", str(root), env=ENV)
+check("on_stop with real spawn < 50 ms", time.perf_counter() - t0 < 0.05)
 
 sys.exit(1 if FAILS else 0)
