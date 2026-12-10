@@ -56,7 +56,11 @@ a closing note or a `Committed`-or-later state line, and no longer show in
 still exists), the first 120 characters of the first message, the last activity
 in AEST, and the recovery steps: open or recreate the workspace from its branch,
 start a chat, `/resume`, pick the session id. Entries cut off mid-turn come
-first. It ends with a pointer to `orca search "<words>"`. Read-only: it never
+first. Only chats started in Orca count (the first record says `entrypoint: orca`).
+A closing note ends a session's entry when it holds the session id (`/prune`
+writes `session:` into the note) or the workspace path. Known gap: a session
+is matched on the last cwd it logged, so one that moved out of its workspace
+is not listed. It ends with a pointer to `orca search "<words>"`. Read-only: it never
 resumes anything. Self-test: `python3 assets/lost.py --selftest`.
 
 ## `/threads <name>` — inspect one
