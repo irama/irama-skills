@@ -1,6 +1,7 @@
 ---
 title: <App name>: <what changed, in plain words>
 brief-id: closing-<yyyy-mm-dd>-<slug>
+session: <session id of this chat>
 eyebrow: Thread closing · <d Month yyyy>
 sub: <One sentence a stranger understands: what is now true that was not true before.>
 ---
