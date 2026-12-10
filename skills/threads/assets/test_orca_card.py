@@ -95,7 +95,11 @@ subprocess.run([sys.executable, str(hook)], input=json.dumps({"session_id": "s3"
 dt = time.perf_counter() - t0
 print(f"hook wall time {dt * 1000:.0f} ms (includes interpreter start)")
 check("hook returns before the slow orca (< 1 s)", dt < 1.0)
-check("hook recorded in-review", OC.read_state("s3").get("orca") == "in-review")
+for _ in range(60):  # the detached child writes the state once the slow orca returns
+    if OC.read_state("s3").get("orca") == "in-review":
+        break
+    time.sleep(0.1)
+check("hook recorded in-review after the set", OC.read_state("s3").get("orca") == "in-review")
 # the real spawn against a slow orca on PATH: on_stop must return in under 50 ms
 os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
 os.environ["ORCA_AGENT_SESSION_ID"] = "x"
