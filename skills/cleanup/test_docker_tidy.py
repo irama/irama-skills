@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Hermetic self-check for docker_tidy.py and the volume rows. Run: python3 skills/cleanup/test_docker_tidy.py
+
+A fake `docker` and `supabase` sit first on PATH in a temp folder and log every call. Nothing real is touched.
+"""
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import apply as A  # noqa: E402
+import docker_tidy as DT  # noqa: E402
+import make_brief as MB  # noqa: E402
+
+FAILS = []
+
+
+def check(name, cond, detail=""):
+    print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  [{detail}]"))
+    if not cond:
+        FAILS.append(name)
+
+
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["FAKE_DIR"]
+a = sys.argv[1:]
+open(d + "/calls.log", "a").write(json.dumps(["docker"] + a) + "\n")
+st = json.load(open(d + "/state.json"))
+if a[0] == "info":
+    sys.exit(0 if st["up"] else 1)
+if a[:2] == ["ps", "-a"]:
+    print("\n".join("\t".join(c) for c in st["containers"]))
+elif a[0] == "ps":
+    print("\n".join(st["running_names"]))
+elif a[0] == "rm":
+    st["containers"] = [c for c in st["containers"] if c[0] != a[-1]]
+elif a[:2] == ["image", "prune"]:
+    print("Total reclaimed space: 1.5GB")
+elif a[:2] == ["system", "df"]:
+    print(json.dumps(st["volumes"]))
+elif a[:2] == ["volume", "rm"]:
+    st["volumes"] = [v for v in st["volumes"] if v["Name"] != a[2]]
+json.dump(st, open(d + "/state.json", "w"))
+'''
+FAKE_SUPA = '#!/bin/sh\necho "supabase $@" >> "$FAKE_DIR/calls.log"\n'
+
+
+def calls(fake):
+    p = Path(fake, "calls.log")
+    return [json.loads(x) if x.startswith("[") else x.split() for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def main():
+    tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+    bindir, fake = tmp / "bin", tmp / "fake"
+    bindir.mkdir()
+    fake.mkdir()
+    for n, body in (("docker", FAKE_DOCKER), ("supabase", FAKE_SUPA)):
+        (bindir / n).write_text(body)
+        (bindir / n).chmod(0o755)
+    os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
+    os.environ["FAKE_DIR"] = str(fake)
+    home = tmp / "home"
+    repo = tmp / "app"
+    (repo / "supabase").mkdir(parents=True)
+    (repo / "supabase" / "config.toml").write_text('project_id = "appdb"\n')
+    os.system(f"git -C {repo} init -q && GIT_COMMITTER_DATE=2020-01-01T00:00:00 git -C {repo} -c user.name=t -c user.email=t@e.invalid commit -q --allow-empty -m x --date='2020-01-01T00:00:00'")
+    state = {"up": True,
+             "containers": [["c1", "web", "exited"], ["c2", "api-test-999999", "running"], ["c3", "db", "running"]],
+             "running_names": ["supabase_db_appdb", "db"],
+             "volumes": [{"Name": "old_data", "Size": "1.2GB", "Links": 0}, {"Name": "live_data", "Size": "5MB", "Links": 1}]}
+    (fake / "state.json").write_text(json.dumps(state))
+    tools = DT.real_tools(home)
+    tools["pid_alive"] = lambda pid: False  # pid 999999 is gone
+    d = {"repos": [{"path": str(repo)}]}
+    out = DT.tidy(d, tools, now=time.time())
+    log = calls(fake)
+    left = [c[0] for c in json.loads((fake / "state.json").read_text())["containers"]]
+    check("a seeded stopped container is removed", "c1" not in left, left)
+    check("a leftover test container with a dead pid is removed", "c2" not in left, left)
+    check("a live container stays", "c3" in left, left)
+    check("images unused for 30 days are pruned", any(c[1:3] == ["image", "prune"] and "until=720h" in c for c in log), log)
+    stop = [c for c in log if c[0] == "supabase"]
+    check("an idle Supabase stack is stopped, data kept", stop and stop[0][1:] == ["stop", "--project-id", "appdb"], stop)
+    check("no call carries --volumes, --no-backup, volume prune or rm -v",
+          not any("--volumes" in c or "--no-backup" in c or c[1:3] == ["volume", "prune"] or (c[1] == "rm" and "-v" in c) for c in log), log)
+    check("no volume was removed by the tidy", not any(c[1:3] == ["volume", "rm"] for c in log if c[0] == "docker"), log)
+    check("only the unused volume is listed", out["volumes"] == [{"name": "old_data", "size": "1.2GB"}], out["volumes"])
+    check("space reclaimed is reported", any("1.5GB" in x for x in out["lines"]), out["lines"])
+
+    # an active repo keeps its Supabase stack
+    (fake / "calls.log").unlink()
+    tools["idle_days"] = lambda r, n: 0.5
+    DT.tidy(d, tools)
+    check("a recently active repo's stack is left running", not [c for c in calls(fake) if c[0] == "supabase"])
+
+    # daemon down: one skip line, no other call, exit 0
+    (fake / "calls.log").unlink()
+    (fake / "state.json").write_text(json.dumps(dict(state, up=False)))
+    down = DT.tidy(d, tools)
+    check("daemon down gives one skip line", down["skipped"] and down["lines"] == [DT.SKIP_LINE] and down["volumes"] == [], down)
+    check("daemon down makes no call but info", [c[1] for c in calls(fake)] == ["info"], calls(fake))
+    run = tmp / "run"
+    os.environ["HOME"] = str(home)
+    check("main exits 0 with the daemon down", DT.main([str(run)]) == 0 and json.loads((run / "docker.json").read_text())["skipped"])
+
+    # brief row and apply
+    (fake / "state.json").write_text(json.dumps(state))
+    rows = {"push": [], "abandoned": [], "volumes": [{"key": "vol-old_data", "name": "old_data", "size": "1.2GB", "options": [MB.REMOVE_VOL, MB.KEEP_VOL], "recommendation": MB.KEEP_VOL},
+                                                       {"key": "vol-live_data", "name": "live_data", "size": "5MB", "options": [MB.REMOVE_VOL, MB.KEEP_VOL], "recommendation": MB.KEEP_VOL}]}
+    (run / "docker.json").write_text(json.dumps(out))
+    built = MB.build_rows({"repos": [], "groups": {}, "counts": {"repos": 0, "worktrees": 0, "fetch_failures": 0}}, run, "r", "/nonexistent", home=home)
+    check("an unused volume becomes a Keep-recommended brief row", [v["name"] for v in built["volumes"]] == ["old_data"] and built["volumes"][0]["recommendation"] == MB.KEEP_VOL, built["volumes"])
+    md = MB.render(built)
+    check("the brief shows the volume with its size", "old_data" in md and "1.2GB" in md and 'data-note="vol-old_data"' in md)
+    (fake / "calls.log").unlink()
+    run2 = tmp / "run2"
+    run2.mkdir()
+    apply = lambda notes: A.apply_all(rows, {"repos": []}, {"notes": notes}, run2, home, lambda ok: {}, lambda: ({}, True), lambda *a: [],
+                                      {"docker": DT.docker}, lambda **k: None)
+    res = apply({"vol-old_data": MB.REMOVE_VOL})
+    vols = [v["Name"] for v in json.loads((fake / "state.json").read_text())["volumes"]]
+    check("a ticked volume row is removed", res["vol-old_data"]["status"] == "volume removed" and "old_data" not in vols, res["vol-old_data"])
+    check("an unticked volume row stays", res["vol-live_data"]["status"] == "kept" and "live_data" in vols, res["vol-live_data"])
+    check("apply's only removal call is a plain volume rm", [c for c in calls(fake) if c[1] == "volume"] == [["docker", "volume", "rm", "old_data"]], calls(fake))
+    res2 = A.apply_all(rows, {"repos": []}, {"notes": {"vol-live_data": "none"}}, tmp / "run3", home, lambda ok: {}, lambda: ({}, True), lambda *a: [],
+                       {"docker": DT.docker}, lambda **k: None)
+    check("an emptied group removes nothing", res2["vol-live_data"]["status"] == "none", res2["vol-live_data"])
+    try:
+        DT.docker("system", "prune", "--volumes")
+        check("the docker wrapper refuses --volumes", False)
+    except AssertionError:
+        check("the docker wrapper refuses --volumes", True)
+    if FAILS:
+        print(f"\n{len(FAILS)} failed")
+        return 1
+    print("\nall passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
