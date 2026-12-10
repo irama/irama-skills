@@ -446,8 +446,8 @@ def classify_one(repo, w, ctx, by_path, runs):
         if (p.get("path") and os.path.realpath(p["path"]) == rp and p.get("tip") == w["tip"]
                 and parked_until(p.get("until"), now) > now):
             return "Parked", f"parked until {p.get('until')}", None
-    for p in ctx["parked"]:  # an expired park of this very tip comes back marked
-        if p.get("path") and os.path.realpath(p["path"]) == rp and p.get("tip") == w["tip"]:
+    for p in ctx["parked"]:  # a park that ended (date passed or tip moved) marks the row, whatever group it lands in
+        if p.get("path") and os.path.realpath(p["path"]) == rp:
             w["park_expired"] = True
     for run in runs:  # rule 2
         cut = run["tip"] and w["tip"] and git(repo["path"], "merge-base", "--is-ancestor", run["tip"], w["tip"])[0] == 0

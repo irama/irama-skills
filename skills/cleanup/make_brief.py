@@ -253,6 +253,53 @@ def default_recommendation(row):
     return RESUME if RESUME in row["options"] else PARK
 
 
+PARKED_STATUS = "status-5"  # the board column named "parked": Orca assigns ids, so the name does not work (dev-hygiene-spike.md)
+IN_REVIEW_STATUS = "in-review"
+
+
+def _orca_set(path, status):
+    r = subprocess.run(["orca", "worktree", "set", "--worktree", f"path:{path}", "--workspace-status", status, "--json"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode:
+        raise RuntimeError((r.stdout + r.stderr).strip()[:200])
+
+
+orca_set = _orca_set  # tests swap in a fake
+
+
+def set_orca_status(w, status):
+    """Move an Orca worktree's board card. Non-Orca rows make no call. A failure never fails the caller: log it."""
+    if not (w.get("orca_managed") or w.get("orca")):
+        return True
+    try:
+        orca_set(w["path"], status)
+        return True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"orca status {status} for {w['path']} failed: {e}", file=sys.stderr)
+        return False
+
+
+def end_parks(d, home):
+    """The one place a park ending is handled: move the Orca card to in-review, then drop the ended entry
+    from parked.json so a later rebuild cannot undo a column the user picked by hand. A failed call keeps the entry for a retry."""
+    ended = [w for r in d["repos"] for w in r["worktrees"] if w.get("park_expired")]
+    if not ended:
+        return
+    f = home / ".claude" / "cleanup" / "parked.json"
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, list):
+        return
+    done = {os.path.realpath(w["path"]) for w in ended if set_orca_status(w, IN_REVIEW_STATUS)}
+    keep = [p for p in data if os.path.realpath(p.get("path") or "") not in done]
+    if len(keep) != len(data):
+        tmp = f.with_name(f.name + ".new")
+        tmp.write_text(json.dumps(keep, indent=1))
+        os.replace(tmp, f)
+
+
 def abandoned_row(repo, w, home, register_sessions):
     main = next((x["path"] for x in repo["worktrees"] if x.get("is_main")), repo["path"])
     name = Path(w["path"]).name
@@ -360,6 +407,7 @@ def running_row(repo, w):
 def build_rows(d, run_dir, run_id, self_cwd, home=None):
     home = home or Path.home()
     regs = load_register_sessions(home)
+    end_parks(d, home)
     rows = {"run_id": run_id, "brief_id": f"cleanup-{run_id}", "generated": time.strftime("%Y-%m-%d %H:%M"),
             "counts": d["counts"], "groups": d["groups"], "running": [], "pruned": [], "push": [], "abandoned": [],
             "skipped": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}

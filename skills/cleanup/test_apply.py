@@ -168,9 +168,19 @@ def main():
     state["procs"] = []
     check("ask text fits the Agent X limits", all(len(x["question"]) <= 500 and 2 <= len(x["choices"]) <= 6 and all(len(c) <= 60 for c in x["choices"]) for x in asks))
 
-    # Park
+    # Park (an Orca-managed fixture: the real apply_all path must set status-5)
+    fake = []
+    MB.orca_set = lambda path, st: fake.append((path, st))
+    G("park")["orca"] = {"id": "fixture"}
     res3 = A.apply_all(rows, d, {"notes": {k("park"): MB.PARK}}, run_dir, home, ctx_fn, lambda: ({}, True), lambda r_, rw: [], tools,
                        lambda **x: asks.append(x), only=k("park"))
+    check("park: apply_all sets an Orca card to the parked column id", fake == [(P("park"), "status-5")], fake)
+    MB.set_orca_status({"path": "/x", "orca_managed": False}, MB.PARKED_STATUS)
+    check("park: non-Orca makes no orca call", fake == [(P("park"), "status-5")], fake)
+    def boom(path, st): raise RuntimeError("orca down")
+    MB.orca_set = boom
+    check("park: an Orca failure does not raise", MB.set_orca_status({"path": "/x", "orca_managed": True}, MB.PARKED_STATUS) is False)
+    MB.orca_set = lambda path, st: fake.append((path, st))
     pj = json.loads((home / ".claude/cleanup/parked.json").read_text())
     mine = next(p for p in pj if p["path"] == P("park"))
     check("park: recorded with a 30 day end and nothing changed on disk",
@@ -183,6 +193,15 @@ def main():
     back = discover()
     bw = next(w for w in back["repos"][0]["worktrees"] if w["path"] == P("park"))
     check("park: back after expiry, marked park expired", bw["group"] == "Abandoned" and bw.get("park_expired"), bw["group"])
+    fake.clear()
+    bw["orca_managed"] = True
+    MB.end_parks(back, home)
+    check("park end: Orca card set to in-review once", fake == [(P("park"), "in-review")], fake)
+    check("park end: the ended entry is dropped from parked.json", not any(p["path"] == P("park") for p in json.loads((home / ".claude/cleanup/parked.json").read_text())))
+    fake.clear()
+    again = discover()  # the next weekly rebuild re-reads parked.json
+    MB.end_parks(again, home)
+    check("park end: a second rebuild makes no call", fake == [], fake)
     brow = MB.abandoned_row(back["repos"][0], bw, home, [])
     check("park: the returned row says so", brow["reason"].startswith("park expired."), brow["reason"])
     mine["until"] = "2099-01-01"

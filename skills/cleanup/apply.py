@@ -311,6 +311,8 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
                 out = park(row, home, now) if res["opt"] == MB.PARK else delete(row, repo, fresh, run_dir, home, tools, datetime.date.fromtimestamp(now))
         except OSError as e:
             out = {"status": "failed", "text": f"Failed: {e}"}
+        if res["opt"] == MB.PARK and out.get("status") == "parked":
+            MB.set_orca_status(fresh, MB.PARKED_STATUS)
         res.update(out)
     ship_pushes(pushes, d, run_dir, ctx_fn, orca_ok, orca_fn, claims_fn, tools, ask_fn, now)
     return results
