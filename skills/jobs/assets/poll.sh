@@ -1055,6 +1055,17 @@ prep_bubbles
 approved=$("${J[@]}" list --ship-approved --all-pages 2>/dev/null) || approved=""
 awaiting=$("${J[@]}" list --awaiting --all-pages 2>/dev/null) || awaiting=""
 listing="" board_busy="" board_read="" tick_picked=""
+# A card reaches Done by several routes (end of run, a later ship, the owner moving it), so every
+# tick sweeps the worktrees of Done cards with no reply pending (see sweep_done.py).
+sweep_done() {
+  local d w="$CFG_DIR/.sweep.$$"
+  d=$("${J[@]}" list --column "done" --all-pages 2>/dev/null) || return 0
+  printf '%s' "$d" >"$w.done"
+  printf '%s' "${awaiting:-"{}"}" >"$w.await"
+  "$PYTHON3_BIN" "$SKILL_DIR/assets/sweep_done.py" "$w.done" "$w.await" "$RUNS" "${J[@]}" 2>&1 | while IFS= read -r l; do log "$l"; done
+  rm -f "$w.done" "$w.await"
+}
+sweep_done
 while :; do
   live_state
   [ "$live_n" -lt "$MAX_RUNS" ] || break
