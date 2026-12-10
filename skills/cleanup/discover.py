@@ -285,12 +285,22 @@ def home_rel(p):
 def latest_cwd(transcript):
     """Last `cwd` field in the tail of a transcript. Streams one seek, never the whole file."""
     try:
+        if str(transcript).endswith(".gz"):
+            # ponytail: gzip cannot seek cheaply; stream line by line, keep only the last match.
+            import gzip
+            last = None
+            with gzip.open(transcript, "rt", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    m = CWD_RE.findall(line)
+                    if m:
+                        last = m[-1]
+            return last
         with open(transcript, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             fh.seek(max(0, fh.tell() - TAIL_BYTES))
             m = CWD_RE.findall(fh.read().decode("utf-8", "ignore"))
         return m[-1] if m else None
-    except OSError:
+    except (OSError, EOFError):
         return None
 
 
