@@ -8,7 +8,7 @@
 
 Warning: a compressed session cannot be resumed with /resume until it is unzipped (gzip -d <file>.gz).
 A transcript is compressed only when it is older than 30 days and nothing holds it: no open file handle,
-no open conductor claim, no parked worktree, no open job card. Each .gz is written to a temp name,
+no open conductor claim, no live session (ps or register), no parked worktree, no open job card. Each .gz is written to a temp name,
 verified to decompress to identical bytes, given the source's mtime, renamed, and only then is the
 original deleted. Never an in-place write.
 """
@@ -57,10 +57,34 @@ def sid_of(home, f):
 
 def open_paths():
     """Every .jsonl path any process holds open, from one lsof run. None when lsof fails (then compress nothing)."""
-    rc, out = sh(["lsof", "-nP", "-Fn"], timeout=120)
-    if rc != 0 and not out:
+    try:
+        r = subprocess.run(["lsof", "-nP", "-Fn"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None  # a timeout must never read as "nothing is open"
+    out = r.stdout
+    if r.returncode != 0 and not out:
         return None
     return {l[1:] for l in out.splitlines() if l.startswith("n") and l.endswith(".jsonl")}
+
+
+def live_text():
+    """Command lines of every running process, from one ps run. None when ps fails (then compress nothing).
+
+    A running `claude --resume <sid>` holds its session in its arguments, with no open handle between writes."""
+    try:
+        r = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def live_register_sessions(home):
+    """Session ids the conductor register lists with a live pid."""
+    sys.path.insert(0, str(HERE.parent / "threads" / "assets"))
+    import register as R
+    R.STATE = home / ".claude" / "state"
+    R.REGISTER = R.STATE / "work-register.jsonl"
+    return {sid for sid, s in R.sessions(R.read()).items() if R.alive(s.get("pid"))}
 
 
 def claimed_sessions(home):
@@ -78,24 +102,26 @@ def parked_paths(home):
 
 
 def job_sessions(home):
-    """Sessions that claimed a job whose card is still open. None when the hub cannot be asked (then compress nothing).
+    """Sessions named on a job card that is still open. None when the hub cannot be asked (then compress nothing).
 
-    ~/.config/jobs/claims.json maps job id -> session id. No jobs app installed: no job sessions."""
-    claims = home / ".config" / "jobs" / "claims.json"
+    The session id comes from `jobs.py list` (the claim sends body["session"]["id"]). claims.json holds claim tokens, not
+    session ids, so it is not read. No jobs app installed: no job sessions."""
     jobs_py = home / ".claude" / "skills" / "jobs" / "assets" / "jobs.py"
-    if not claims.is_file() or not jobs_py.is_file():
+    if not jobs_py.is_file():
         return set()
+    out_ids = set()
     try:
-        by_job = json.loads(claims.read_text())
-        open_ids = set()
         for col in JOB_COLUMNS:
             rc, out = sh([sys.executable, str(jobs_py), "list", "--column", col, "--all-pages"], timeout=120)
             if rc != 0:
                 return None
-            open_ids |= {str(j.get("id")) for j in json.loads(out).get("jobs", [])}
+            for j in json.loads(out).get("jobs", []):
+                sid = j.get("session_id") or (j.get("session") or {}).get("id")
+                if isinstance(sid, str) and sid:
+                    out_ids.add(sid)
     except (OSError, ValueError, AttributeError):
         return None
-    return {s for j, s in by_job.items() if str(j) in open_ids and isinstance(s, str)}
+    return out_ids
 
 
 # ---- selection ------------------------------------------------------------
@@ -116,6 +142,8 @@ def candidates(home, now, holders):
         why = None
         if str(f) in holders["open"] or os.path.realpath(f) in holders["open"]:
             why = "held open"
+        elif sid and (sid in holders.get("live", ()) or sid in (holders.get("ps") or "")):
+            why = "live session"
         elif sid in holders["claimed"]:
             why = "conductor claim"
         elif sid in holders["jobs"]:
@@ -137,10 +165,13 @@ def compress(src, opener=gzip.open):
     src = Path(src)
     dst = src.with_name(src.name + ".gz")
     tmp = src.with_name(src.name + ".gz.tmp")
+    side = src.with_name(src.name + ".tidy-old")  # not *.jsonl, so no reader sees it as a session
     st = src.stat()
     h = hashlib.sha256()
+    tmp.unlink(missing_ok=True)  # never write through a leftover or planted name
     try:
-        with open(src, "rb") as fin, open(tmp, "wb") as raw:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with open(src, "rb") as fin, os.fdopen(fd, "wb") as raw:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
                 while b := fin.read(CHUNK):
                     h.update(b)
@@ -152,19 +183,27 @@ def compress(src, opener=gzip.open):
             while b := fh.read(CHUNK):
                 v.update(b)
                 n += len(b)
-        now_st = src.stat()
         if v.digest() != h.digest() or n != st.st_size:
             raise ValueError("verify failed: .gz does not decompress to the source bytes")
-        if (now_st.st_size, now_st.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
-            raise ValueError("source changed while compressing")
         shutil.copymode(src, tmp)
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))  # liveness checks read the .gz mtime
+        # Move the source aside first: a writer's open handle follows the inode, so an append after the
+        # verify shows in the side file's size or mtime. Only then is the .gz put in place.
+        os.rename(src, side)
+        now_st = side.stat()
+        if (now_st.st_size, now_st.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            try:
+                os.link(side, src)  # never overwrite a file a writer made at the old name
+                side.unlink()
+            except FileExistsError:
+                raise ValueError(f"source changed while compressing; original kept at {side.name}")
+            raise ValueError("source changed while compressing")
         os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     saved = st.st_size - dst.stat().st_size
-    src.unlink()  # only now
+    side.unlink()  # only now
     return saved
 
 
@@ -189,9 +228,10 @@ def tidy(home=None, now=None, dry_run=False, holders=None, opener=gzip.open):
     now = now or time.time()
     res = {"dry_run": dry_run, "compressed": [], "failed": [], "skipped": [], "bytes_saved": 0, "would_compress_bytes": 0}
     if holders is None:
-        holders = {"open": open_paths(), "claimed": claimed_sessions(home), "parked": parked_paths(home), "jobs": job_sessions(home)}
-    if holders["open"] is None or holders["jobs"] is None:
-        res["aborted"] = "could not tell what holds sessions (lsof or the jobs hub failed); compressed nothing"
+        holders = {"open": open_paths(), "claimed": claimed_sessions(home), "parked": parked_paths(home), "jobs": job_sessions(home),
+                   "ps": live_text(), "live": live_register_sessions(home)}
+    if holders["open"] is None or holders["jobs"] is None or holders.get("ps", "") is None:
+        res["aborted"] = "could not tell what holds sessions (lsof, ps or the jobs hub failed); compressed nothing"
         todo, skipped = [], []
     else:
         todo, skipped = candidates(home, now, holders)
@@ -226,16 +266,24 @@ def plist_path():
     return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
+def reader_files(home):
+    """The G1 readers that must understand .jsonl.gz before anything is compressed."""
+    skills = HERE.parent
+    return {"kb (xagent/kb/sessions.py)": home / "LOCAL-DEV" / "xagent" / "kb" / "sessions.py",
+            "conductor (threads/assets/register.py)": skills / "threads" / "assets" / "register.py",
+            "cleanup (discover.py)": HERE / "discover.py",
+            "jobs poller (jobs/assets/poll.sh)": skills / "jobs" / "assets" / "poll.sh",
+            "jobs (jobs/assets/jobs.py)": skills / "jobs" / "assets" / "jobs.py",
+            "cleanup (make_brief.py)": HERE / "make_brief.py"}
+
+
 def readers_ready(home=None):
     """Names of the readers that cannot yet read .jsonl.gz. Empty list means safe to install."""
-    home = home or Path.home()
-    probes = {"kb (xagent/kb/sessions.py)": home / "LOCAL-DEV" / "xagent" / "kb" / "sessions.py",
-              "conductor (threads/assets/register.py)": HERE.parent / "threads" / "assets" / "register.py",
-              "cleanup (discover.py)": HERE / "discover.py"}  # needle ".gz": it matches the suffix generically
     out = []
-    for name, p in probes.items():
+    for name, p in reader_files(home or Path.home()).items():
         try:
-            ok = (".gz" if "discover" in p.name else ".jsonl.gz") in p.read_text(errors="ignore")
+            # discover.py reads the suffix generically (endswith(".gz")), so its needle is ".gz"
+            ok = (".gz" if p.name == "discover.py" else ".jsonl.gz") in p.read_text(errors="ignore")
         except OSError:
             ok = False
         if not ok:

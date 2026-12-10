@@ -99,6 +99,70 @@ with tempfile.TemporaryDirectory() as t:
         ok = mismatch.exists() and not Path(str(mismatch) + ".gz").exists()
     check("source changed mid-write keeps the original", ok)
 
+    # P1: open job card guard reads the session id off a realistic `jobs.py list` payload
+    jhome = Path(t) / "jh"; ja = jhome / ".claude/skills/jobs/assets"; ja.mkdir(parents=True)
+    (ja / "jobs.py").write_text("")
+    (jhome / ".config/jobs").mkdir(parents=True)
+    (jhome / ".config/jobs/claims.json").write_text(json.dumps({"7": "9f1c0e5e-uuid4-claim-token"}))
+    payload = {"jobs": [{"id": 7, "title": "x", "column": "in_progress", "session_id": "s-job-real"}], "next_cursor": None}
+    real_sh = MT.sh
+    MT.sh = lambda argv, timeout=600: (0, json.dumps(payload))
+    got = MT.job_sessions(jhome)
+    MT.sh = lambda argv, timeout=600: (1, "hub down")
+    down = MT.job_sessions(jhome)
+    MT.sh = real_sh
+    check("job guard keys on the list payload's session id, not claims.json", got == {"s-job-real"}, got)
+    check("jobs list failure: compress nothing", down is None)
+
+    # P2: lsof timeout or OSError aborts; ps failure aborts
+    import subprocess
+    real_run = subprocess.run
+    def boom(*a, **k): raise subprocess.TimeoutExpired("lsof", 1)
+    subprocess.run = boom
+    check("lsof timeout returns None", MT.open_paths() is None)
+    check("ps failure returns None", MT.live_text() is None)
+    subprocess.run = real_run
+
+    # P4: a session id in a running claude's arguments, or a live register session, is skipped
+    live = mk(home, "-p1", "s-live-ps"); reg = mk(home, "-p1", "s-live-reg")
+    h4 = dict(holders, open=set(), claimed=set(), jobs=set(), ps="claude --resume s-live-ps", live={"s-live-reg"})
+    r = MT.tidy(home, dry_run=True, holders=h4)
+    sk = {Path(f).name: w for f, w in r["skipped"]}
+    check("ps argument and live register session are skipped",
+          sk.get("s-live-ps.jsonl") == "live session" and sk.get("s-live-reg.jsonl") == "live session", sk)
+    r = MT.tidy(home, dry_run=True, holders=dict(h4, ps=None))
+    check("ps failure aborts the pass", not r["would_compress"] and r.get("aborted"), r)
+
+    # P2 window: an append landing after the rename keeps the original and no .gz
+    win = mk(home, "-p1", "s-window")
+    real_rename = os.rename
+    def rename_then_append(a, b):
+        real_rename(a, b)
+        if str(b).endswith(".tidy-old"):
+            with open(b, "ab") as fh: fh.write(b"late\n")
+    os.rename = rename_then_append
+    try:
+        MT.compress(win); ok = False
+    except ValueError:
+        ok = True
+    finally:
+        os.rename = real_rename
+    check("append during the rename window keeps the original", ok and win.exists() and win.read_bytes().endswith(b"late\n")
+          and not Path(str(win) + ".gz").exists() and not list(home.glob("**/*.tmp")) and not list(home.glob("**/*.tidy-old")))
+
+    # P3: a planted symlink at the temp name is not followed
+    sym = mk(home, "-p1", "s-sym"); victim_f = home / "victim.txt"; victim_f.write_text("keep")
+    os.symlink(victim_f, str(sym) + ".gz.tmp")
+    MT.compress(sym)
+    check("symlink at the temp name is not followed", victim_f.read_text() == "keep" and Path(str(sym) + ".gz").exists())
+
+    # P3: install guard names every reader lacking the literal
+    h3 = Path(t) / "h3"; (h3 / "LOCAL-DEV/xagent/kb").mkdir(parents=True)
+    (h3 / "LOCAL-DEV/xagent/kb/sessions.py").write_text('".jsonl.gz"')
+    miss = MT.readers_ready(h3)
+    real_readers = MT.reader_files
+    check("guard covers all six readers", len(MT.reader_files(h3)) == 6, MT.reader_files(h3))
+
     # install refuses when a reader lacks .gz support; plist holds no home path
     home2 = Path(t) / "h2"; (home2 / "LOCAL-DEV/xagent/kb").mkdir(parents=True)
     (home2 / "LOCAL-DEV/xagent/kb/sessions.py").write_text("no support")
