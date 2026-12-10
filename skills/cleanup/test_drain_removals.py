@@ -25,6 +25,8 @@ a = sys.argv[1:]
 if a[:2] == ["agent", "list"]:
     print(json.dumps({{"result": {{"agents": [{{"state": os.environ.get("FAKE_STATE", "done")}}]}}}}))
 elif a[:2] == ["worktree", "rm"]:
+    if os.environ.get("FAKE_RM_NF"):
+        shutil.rmtree(a[a.index("--worktree") + 1][5:]); print("selector_not_found"); sys.exit(1)
     if os.environ.get("FAKE_RM_FAIL"):
         print("boom"); sys.exit(1)
     p = a[a.index("--worktree") + 1][5:]
@@ -79,7 +81,7 @@ with tempfile.TemporaryDirectory() as t:
     (bindir / "orca").write_text(FAKE.format(py=sys.executable)); (bindir / "orca").chmod(0o755)
     os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
     os.environ["FAKE_LOG"] = str(tmp / "rm.log")
-    os.environ.pop("FAKE_STATE", None); os.environ.pop("FAKE_RM_FAIL", None)
+    os.environ.pop("FAKE_STATE", None); os.environ.pop("FAKE_RM_FAIL", None); os.environ.pop("FAKE_RM_NF", None)
 
     # gone
     repo, wt = setup(tmp, "gone"); e = entry(repo, wt, "gone"); subprocess.run(["rm", "-rf", str(wt)])
@@ -134,11 +136,38 @@ with tempfile.TemporaryDirectory() as t:
     out, left = run(tmp, [e2], FAKE_RM_FAIL=1)
     check("gave up after 7 days: dropped", out[0]["outcome"] == "gave up" and not left, out)
 
-    # plist holds no committed home path
-    src = Path(HERE, "drain_removals.py").read_text()
-    check("source has no hard-coded home path", "/Users/" not in src)
-    p = plistlib.loads(plistlib.dumps({"Label": DR.LABEL}))
-    check("label set", p["Label"] == DR.LABEL)
+    os.environ.pop("FAKE_RM_FAIL", None)
+
+    # unsafe ignored file (not a secret, differs from main): kept
+    repo, wt = setup(tmp, "ign")
+    (repo / ".gitignore").write_text("*.dat\n"); git(repo, "add", "."); git(repo, "commit", "-qm", "ig")
+    git(wt, "merge", "-q", "main"); e = entry(repo, wt, "ign"); (wt / "keep.dat").write_text("precious")
+    out, left = run(tmp, [e])
+    check("unsafe ignored file: kept on disk", out[0]["outcome"] == "changed, kept" and wt.exists(), out)
+
+    # selector_not_found on rm counts as gone
+    repo, wt = setup(tmp, "nf"); e = entry(repo, wt, "nf")
+    out, left = run(tmp, [e], FAKE_RM_NF=1)
+    check("selector_not_found: removed", out[0]["outcome"] == "removed" and not left, out)
+    os.environ.pop("FAKE_RM_NF")
+
+    # a bad entry does not stop the next one
+    repo, wt = setup(tmp, "after"); e = entry(repo, wt, "after")
+    out, left = run(tmp, [{"path": 5}, e])
+    check("bad entry logged, next entry still drained", out[0]["outcome"] == "bad entry" and out[1]["outcome"] == "removed", out)
+
+    # install writes a plist with run-time paths and makes the log folder
+    home = tmp / "inst"; home.mkdir()
+    calls = []
+    DR.sh = lambda argv: (calls.append(argv), (0, ""))[1]
+    DR.plist_path = lambda: home / "x.plist"
+    os.environ["HOME"] = str(home)
+    DR.install()
+    pl = plistlib.loads((home / "x.plist").read_bytes())
+    check("install: plist label and args", pl["Label"] == DR.LABEL and pl["ProgramArguments"][-1] == "drain"
+          and pl["StartInterval"] == 900, pl)
+    check("install: log folder made", (home / ".claude" / "cleanup").is_dir())
+    check("source has no hard-coded home path", "/Users/" not in Path(HERE, "drain_removals.py").read_text())
 
 print("\nFAILED: " + ", ".join(FAILS) if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

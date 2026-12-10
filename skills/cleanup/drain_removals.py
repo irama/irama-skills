@@ -41,6 +41,10 @@ def sh(argv):
         return 1, str(e)
 
 
+class Changed(RuntimeError):
+    pass
+
+
 def parse_ts(s):
     return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
@@ -88,6 +92,11 @@ def drain_one(e, home, now, today):
         return "not quiet", "", True
     if changed(e):
         return "changed, kept", "", False
+    secrets = [str(r) for r in AP.secret_files(path)]
+    # ignored files that are neither build output, a copy of main's, nor a secret we move: removal would lose them
+    lost = [u for u in PA.unsafe_ignored(repo, path) if not any(r == u.rstrip("/") or r.startswith(u) for r in secrets)]
+    if lost:
+        return "changed, kept", f"unsafe ignored files: {', '.join(lost[:5])}", False
     tag = f"cleanup/deleted/{branch}-{today:%Y%m%d}"
     if D.git(repo, "show-ref", "--verify", "--quiet", f"refs/tags/{tag}")[0] == 0:
         if D.git(repo, "rev-parse", f"{tag}^{{commit}}")[1].strip() != e["tip"]:
@@ -101,7 +110,7 @@ def drain_one(e, home, now, today):
     kept_dir = home / ".claude" / "cleanup" / "drain-kept" / f"{Path(path).name}-{hashlib.sha1(os.path.realpath(path).encode()).hexdigest()[:8]}"
     moved = []
     try:
-        for rel in AP.secret_files(path):
+        for rel in secrets:
             dst = kept_dir / rel
             if os.path.lexists(dst):
                 raise RuntimeError(f"kept file {dst} already exists")
@@ -110,7 +119,11 @@ def drain_one(e, home, now, today):
             moved.append(rel)
             if not os.path.islink(dst):
                 os.chmod(dst, 0o600)
+        if changed(e):  # re-check right before rm: the chat may have woken during the moves
+            raise Changed()
         rc, o = sh(["orca", "worktree", "rm", "--worktree", f"path:{path}", "--delete-branch", "--json"])  # no --force: spike
+        if rc != 0 and "selector_not_found" in o:
+            rc = 0  # already gone (spike: treat as done)
         if rc != 0:
             raise RuntimeError(f"orca worktree rm failed: {o[:300]}")
         if os.path.exists(path):
@@ -122,6 +135,8 @@ def drain_one(e, home, now, today):
                     shutil.move(str(kept_dir / rel), str(Path(path, rel)))
             if made:
                 D.git(repo, "tag", "-d", tag)
+        if isinstance(err, Changed):
+            return "changed, kept", "", False
         if now - parse_ts(e["queued_at"]) > GIVE_UP_SECS:
             return "gave up", str(err), False
         return "failed", str(err), True
@@ -148,8 +163,8 @@ def drain(home=None, now=None):
             try:
                 e = json.loads(line)
                 outcome, detail, k = drain_one(e, home, now, today)
-            except (ValueError, KeyError) as err:
-                out.append({"outcome": "bad entry", "detail": str(err), "line": line[:200]})
+            except Exception as err:  # one bad entry never stops the rest
+                out.append({"outcome": "bad entry", "detail": f"{type(err).__name__}: {err}", "line": line[:200]})
                 continue
             if k:
                 keep.append(line)
@@ -184,6 +199,7 @@ def install():
             "StandardErrorPath": str(Path.home() / ".claude" / "cleanup" / "drain.err")}
     p = plist_path()
     p.parent.mkdir(parents=True, exist_ok=True)
+    (Path.home() / ".claude" / "cleanup").mkdir(parents=True, exist_ok=True)  # launchd will not create the log folder
     sh(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"])
     p.write_bytes(plistlib.dumps(data))
     rc, o = sh(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(p)])
