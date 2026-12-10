@@ -342,6 +342,11 @@ def cmd_claim(key, note):
               f"they hold it")
         return 1
     print(f"claimed {key}")
+    try:
+        import orca_card  # the card's name and column; never fails a claim
+        orca_card.on_claim(sid, key.split(":")[0], note, str(Path.cwd()))
+    except Exception:
+        pass
     return 0
 
 
@@ -365,6 +370,11 @@ def cmd_signoff(key, status_name, note):
     append({"kind": "claim", "session": sid, "thread": sess.get(sid, {}).get("thread"),
             "repo": c.get("repo"), "key": key, "state": status_name, "note": note})
     print(f"{key}: {status_name}")
+    try:
+        import orca_card
+        orca_card.on_signoff(sid, status_name)
+    except Exception:
+        pass
     return 0
 
 
