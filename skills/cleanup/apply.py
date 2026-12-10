@@ -24,6 +24,7 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import discover as D  # noqa: E402
+import docker_tidy as DT  # noqa: E402
 import make_brief as MB  # noqa: E402
 import prune_auto as PA  # noqa: E402
 import resume as RS  # noqa: E402
@@ -102,6 +103,17 @@ def problem_with(row, fresh, ctx):
 
 
 # ── Park ─────────────────────────────────────────────────────────────────────
+
+def remove_volume(row, tools):
+    """A ticked volume row. Plain `docker volume rm <name>`: no force, so Docker refuses a volume a container now uses."""
+    name = row["name"]
+    if not DT.VOL_OK.match(name):
+        return {"status": "refused", "text": "Refused: the volume name is not a plain name."}
+    rc, o = tools["docker"]("volume", "rm", name)
+    if rc != 0:
+        return {"status": "failed", "text": f"Not removed: {o[:200]}. The volume is as it was."}
+    return {"status": "volume removed", "text": f"Removed the Docker volume {name} ({row['size']}). The data in it is gone."}
+
 
 def park(row, home, now):
     f = home / ".claude" / "cleanup" / "parked.json"
@@ -202,7 +214,7 @@ def delete(row, repo, w, run_dir, home, tools, today):
 def real_tools(home):
     sh = PA.sh
     return {"orca_rm": lambda path: sh(["orca", "worktree", "rm", "--worktree", f"path:{path}", "--force", "--delete-branch", "--json"]),
-            "kill_repo": PA.real_tools(home)["kill_repo"], **SH.real_tools(), **RS.real_tools()}
+            "kill_repo": PA.real_tools(home)["kill_repo"], "docker": DT.docker, **SH.real_tools(), **RS.real_tools()}
 
 
 def prune_ready(repo, ctx_fn, orca_fn, claims_fn, tools):
@@ -226,7 +238,7 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
     """Returns {key: result}. Each result has q, label, status and text; results.json merges with an earlier pass."""
     now = now or time.time()
     notes = read_notes(payload)
-    allrows = rows["push"] + rows["abandoned"]
+    allrows = rows["push"] + rows["abandoned"] + rows.get("volumes", [])
     results, todo = {}, []
     try:
         prior = json.loads((run_dir / "results.json").read_text())
@@ -252,13 +264,15 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
         if kind == "none":
             res.update(status="none", text="Left alone. You unticked every box, so nothing ran. It comes back at the next cleanup.")
         elif kind == "ask":
-            what = f"{row['repo']}/{row.get('name') or 'push'}"
+            what = f"{row.get('repo', 'Docker')}/{row.get('name') or 'push'}"
             if len(opt) > 1:
                 ask = make_ask(f"You ticked {' and '.join(opt)} for {what}. Cleanup acts on one box per row. Which one?", opt)
             else:
                 ask = make_ask(f"The answer for {what} was not one of its options, so nothing ran. What now?", [LEAVE, AGAIN])
             ask_fn(**ask)
             res.update(status="asked", text="Nothing ran. " + ask["question"] + " An Agent X ask went out.")
+        elif opt == MB.KEEP_VOL:
+            res.update(status="kept", text="Kept. The volume was not touched. It comes back at the next cleanup while it stays unused.")
         elif opt == MB.HOLD:
             res.update(status="held", text="Held. Nothing was pushed. It appears again at the next cleanup.")
         elif opt in UNSUPPORTED:
@@ -272,6 +286,9 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
         if row["key"].startswith("push-"):
             pushes.setdefault(row["path"], {"merged": []}).update(shown=res["opt"] == MB.PUSH_NOW, row=row)
     for row, res in sorted(todo, key=lambda t: ORDER.get(t[1]["opt"], 9)):
+        if row["key"].startswith("vol-"):
+            res.update(remove_volume(row, tools))
+            continue
         if row["key"].startswith("push-"):  # a push row is the main checkout, not an Abandoned worktree: its re-check is the range check
             repo, _ = find(d, row["path"])
             if repo is None:

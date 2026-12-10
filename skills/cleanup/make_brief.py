@@ -31,6 +31,7 @@ ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
 
 PUSH_NOW, PUSH_LATER, HOLD = "Push now", "Push when the running work lands", "Hold, ask me again next cleanup"
 RESUME, MERGE, PARK, DELETE = "Resume from its handoff", "Merge and push", "Park for 30 days", "Delete"
+REMOVE_VOL, KEEP_VOL = "Remove this volume", "Keep it"
 HELD_STATES = {"waiting-on-user", "blocked"}
 LABELS = ["For you", "What the change does", "How far it got", "Why it stopped", "Recommended"]
 
@@ -410,7 +411,7 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
     end_parks(d, home)
     rows = {"run_id": run_id, "brief_id": f"cleanup-{run_id}", "generated": time.strftime("%Y-%m-%d %H:%M"),
             "counts": d["counts"], "groups": d["groups"], "running": [], "pruned": [], "push": [], "abandoned": [],
-            "skipped": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}
+            "skipped": [], "docker": docker_of(run_dir), "volumes": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}
     for r in d["repos"]:
         if r["fetch_failed"]:
             rows["fetch_failed"].append(Path(r["path"]).name)
@@ -434,7 +435,17 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
                 rows["abandoned"].append(row)
         if r.get("push"):
             rows["push"].append(push_row(r, self_cwd))
+    rows["volumes"] = [{"key": f"vol-{slug(v['name'])}", "name": v["name"], "size": v["size"], "options": [REMOVE_VOL, KEEP_VOL],
+                        "recommendation": KEEP_VOL} for v in rows["docker"].get("volumes", [])]
     return rows
+
+
+def docker_of(run_dir):
+    """The Docker step's report (docker_tidy.py writes it before the rows). Absent file: the step did not run."""
+    try:
+        return json.loads((Path(run_dir) / "docker.json").read_text())
+    except (OSError, ValueError):
+        return {"skipped": True, "lines": ["The Docker step did not run this week."], "volumes": []}
 
 
 # ── the brief ────────────────────────────────────────────────────────────────
@@ -597,6 +608,7 @@ def results_call(results):
              (n("waiting"), f"left {n('waiting')} push(es) waiting for running work"),
              (n("launched"), f"started {n('launched')} thread(s) in Orca from handoffs"),
              (n("bubble"), f"started no thread for {n('bubble')} resume row(s) and sent each as a done bubble with its command"),
+             (n("volume removed"), f"removed {n('volume removed')} Docker volume(s) you ticked"), (n("kept"), f"kept {n('kept')} Docker volume(s)"),
              (n("unsupported"), f"did nothing for {n('unsupported')} that cleanup cannot run")]
     parts = [t for c, t in parts if c] or ["did nothing"]
     bad = n("failed") + n("refused")
@@ -729,6 +741,18 @@ Each row says what the work was for, what the change does, how far it got and wh
     if not ab:
         md.append("\nNothing looks abandoned.\n")
 
+    vols = rows.get("volumes", [])
+    dk = rows.get("docker") or {"lines": [], "volumes": []}
+    md.append("\n# Docker\n\nDocker is tidied on its own each week. Cleanup never removes a volume unless you tick it.\n")
+    md.append(f"\n## Docker tidy-up :: {plural(len(vols), 'unused volume')}\n")
+    md.append("\n".join("- " + plain(x) for x in dk["lines"]) + "\n")
+    for v in vols:
+        md.append(answered(results, v["key"], q, f"Remove the unused Docker volume {plain(v['name'])}?", plain(v["size"])))
+        md.append(outcome_md(results[v["key"]]) if results else choices(
+            v["key"], v["options"], v["recommendation"],
+            {REMOVE_VOL: f"frees {plain(v['size'])} and the data in it is gone for good. Certain: no container uses it now",
+             KEEP_VOL: "costs the disk space it holds. Buys time to check what is in it"}))
+        q += 1
     md.append("""
 # Words used here
 

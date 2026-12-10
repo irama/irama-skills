@@ -194,7 +194,7 @@ def test_brief(tmp):
     md = M.render(sample_rows(tmp), read_only=True)
     parts = re.findall(r"^# (.+)$", md, re.M)
     check("four parts in order, then definitions",
-          parts == ["Running", "Pruned", "Ready to push", "Looks abandoned", "Words used here"], parts)
+          parts == ["Running", "Pruned", "Ready to push", "Looks abandoned", "Docker", "Words used here"], parts)
     check("per-run brief id", "brief-id: cleanup-2026-11-27-1400" in md)
     groups = re.findall(r"<fieldset data-note-group.*?</fieldset>", md, re.S)
     check("one fieldset per decision row (1 push + 2 abandoned)", len(groups) == 3, len(groups))
