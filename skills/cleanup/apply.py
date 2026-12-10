@@ -264,7 +264,7 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
         if kind == "none":
             res.update(status="none", text="Left alone. You unticked every box, so nothing ran. It comes back at the next cleanup.")
         elif kind == "ask":
-            what = f"{row['repo']}/{row.get('name') or 'push'}"
+            what = f"{row.get('repo', 'Docker')}/{row.get('name') or 'push'}"
             if len(opt) > 1:
                 ask = make_ask(f"You ticked {' and '.join(opt)} for {what}. Cleanup acts on one box per row. Which one?", opt)
             else:

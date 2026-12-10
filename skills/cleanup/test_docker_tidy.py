@@ -40,10 +40,12 @@ elif a[0] == "ps":
     print("\n".join(st["running_names"]))
 elif a[0] == "rm":
     st["containers"] = [c for c in st["containers"] if c[0] != a[-1]]
-elif a[:2] == ["image", "prune"]:
-    print("Total reclaimed space: 1.5GB")
+elif a[:2] == ["image", "ls"]:
+    print("\n".join("\t".join(i) for i in st["images"]))
 elif a[:2] == ["system", "df"]:
     print(json.dumps(st["volumes"]))
+elif a[0] == "rmi":
+    pass
 elif a[:2] == ["volume", "rm"]:
     st["volumes"] = [v for v in st["volumes"] if v["Name"] != a[2]]
 json.dump(st, open(d + "/state.json", "w"))
@@ -74,7 +76,9 @@ def main():
     state = {"up": True,
              "containers": [["c1", "web", "exited"], ["c2", "api-test-999999", "running"], ["c3", "db", "running"]],
              "running_names": ["supabase_db_appdb", "db"],
-             "volumes": [{"Name": "old_data", "Size": "1.2GB", "Links": 0}, {"Name": "live_data", "Size": "5MB", "Links": 1}]}
+             "images": [["i1", "node"], ["i2", "supabase/postgres"], ["i3", "public.ecr.aws/supabase/studio"]],
+             "volumes": [{"Name": "old_data", "Size": "1.2GB", "Links": 0}, {"Name": "live_data", "Size": "5MB", "Links": 1},
+                         {"Name": "supabase_db_appdb", "Size": "9GB", "Links": 0, "Labels": "com.supabase.cli.project=appdb"}]}
     (fake / "state.json").write_text(json.dumps(state))
     tools = DT.real_tools(home)
     tools["pid_alive"] = lambda pid: False  # pid 999999 is gone
@@ -83,16 +87,16 @@ def main():
     log = calls(fake)
     left = [c[0] for c in json.loads((fake / "state.json").read_text())["containers"]]
     check("a seeded stopped container is removed", "c1" not in left, left)
-    check("a leftover test container with a dead pid is removed", "c2" not in left, left)
+    check("a running test-named container is never removed", "c2" in left and not any(c[1] == "rm" and "-f" in c for c in log), (left, log))
     check("a live container stays", "c3" in left, left)
-    check("images unused for 30 days are pruned", any(c[1:3] == ["image", "prune"] and "until=720h" in c for c in log), log)
+    check("old images are removed one by one, Supabase images kept", [c[2] for c in log if c[1] == "rmi"] == ["i1"] and not any(c[1:3] == ["image", "prune"] for c in log), log)
+    check("a Supabase-labelled volume is not listed as unused", [v["name"] for v in out["volumes"]] == ["old_data"], out["volumes"])
     stop = [c for c in log if c[0] == "supabase"]
     check("an idle Supabase stack is stopped, data kept", stop and stop[0][1:] == ["stop", "--project-id", "appdb"], stop)
     check("no call carries --volumes, --no-backup, volume prune or rm -v",
           not any("--volumes" in c or "--no-backup" in c or c[1:3] == ["volume", "prune"] or (c[1] == "rm" and "-v" in c) for c in log), log)
     check("no volume was removed by the tidy", not any(c[1:3] == ["volume", "rm"] for c in log if c[0] == "docker"), log)
     check("only the unused volume is listed", out["volumes"] == [{"name": "old_data", "size": "1.2GB"}], out["volumes"])
-    check("space reclaimed is reported", any("1.5GB" in x for x in out["lines"]), out["lines"])
 
     # an active repo keeps its Supabase stack
     (fake / "calls.log").unlink()
@@ -131,6 +135,9 @@ def main():
     check("apply's only removal call is a plain volume rm", [c for c in calls(fake) if c[1] == "volume"] == [["docker", "volume", "rm", "old_data"]], calls(fake))
     res2 = A.apply_all(rows, {"repos": []}, {"notes": {"vol-live_data": "none"}}, tmp / "run3", home, lambda ok: {}, lambda: ({}, True), lambda *a: [],
                        {"docker": DT.docker}, lambda **k: None)
+    both = A.apply_all(rows, {"repos": []}, {"notes": {"vol-live_data": f"{MB.REMOVE_VOL}, {MB.KEEP_VOL}"}}, tmp / "run4", home, lambda ok: {}, lambda: ({}, True), lambda *a: [],
+                       {"docker": DT.docker}, lambda **k: None)
+    check("both boxes ticked on a volume row asks, without a crash", both["vol-live_data"]["status"] == "asked" and "Docker/" in both["vol-live_data"]["text"], both["vol-live_data"])
     check("an emptied group removes nothing", res2["vol-live_data"]["status"] == "none", res2["vol-live_data"])
     try:
         DT.docker("system", "prune", "--volumes")

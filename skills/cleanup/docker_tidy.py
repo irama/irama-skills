@@ -3,7 +3,7 @@
 
     docker_tidy.py <run-dir> [discover.json]
 
-Removes stopped containers and `*-test-<pid>` containers whose pid is gone, prunes images unused for 30 days,
+Removes stopped containers (never a running one), removes unused non-Supabase images built over 30 days ago,
 runs `supabase stop` (data kept, never --no-backup) for a local stack whose repo was idle 3 days, and lists each
 unused volume. It writes <run-dir>/docker.json; make_brief.py turns the volumes into brief rows and apply.py
 removes one only when the owner ticks it. NEVER pass --volumes (or `volume prune`, or `rm -v`) anywhere here.
@@ -20,7 +20,7 @@ from pathlib import Path
 
 IDLE_DAYS = 3
 SKIP_LINE = "Docker is not running, so the Docker step was skipped."
-TEST_RE = re.compile(r"-test-(\d+)$")
+SUPA_IMG = ("supabase/", "public.ecr.aws/supabase/")  # a stack needs these to restart
 VOL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")  # a name that cannot read as an option
 
 
@@ -49,19 +49,22 @@ def pid_alive(pid):
 
 def repo_idle_days(repo, home, now):
     """Days since the newest commit, transcript write or dev server in the repo. A running process with its cwd inside counts as now."""
+    _, w = sh(["git", "-C", repo, "worktree", "list", "--porcelain"], 30)
+    roots = [repo] + [x[9:] for x in w.splitlines() if x.startswith("worktree ") and x[9:] != repo]  # worktrees may live outside the repo folder
     _, o = sh(["lsof", "-d", "cwd", "-Fn"], 30)
-    if any(x[1:] == repo or x[1:].startswith(repo + "/") for x in o.splitlines() if x.startswith("n/")):
+    if any(x[1:] == r or x[1:].startswith(r + "/") for x in o.splitlines() if x.startswith("n/") for r in roots):
         return 0.0
     newest = 0.0
     rc, o = sh(["git", "-C", repo, "log", "-1", "--all", "--format=%ct"], 30)
     if rc == 0 and o.isdigit():
         newest = float(o)
-    enc = re.sub(r"[^A-Za-z0-9]", "-", repo)
-    for f in glob.glob(str(home / ".claude" / "projects" / (enc + "*") / "*.jsonl*")):
-        try:
-            newest = max(newest, os.path.getmtime(f))
-        except OSError:
-            pass
+    for r in roots:
+        enc = re.sub(r"[^A-Za-z0-9]", "-", r)
+        for f in glob.glob(str(home / ".claude" / "projects" / (enc + "*") / "*.jsonl*")):
+            try:
+                newest = max(newest, os.path.getmtime(f))
+            except OSError:
+                pass
     return (now - newest) / 86400 if newest else 1e9
 
 
@@ -93,16 +96,16 @@ def tidy(d, tools, now=None):
     rc, o = tools["docker"]("ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.State}}")
     rows = [x.split("\t") for x in o.splitlines() if x.count("\t") == 2] if rc == 0 else []
     for cid, name, state in rows:
-        m = TEST_RE.search(name)
-        stopped = state in ("exited", "created", "dead")
-        if stopped or (m and not tools["pid_alive"](int(m.group(1)))):
-            # no -v: a container's anonymous volumes stay and show up as volume rows
-            r, _ = tools["docker"]("rm", *(() if stopped else ("-f",)), cid)
+        # ponytail: the harness that makes `*-test-<pid>` containers is unknown, so a running container is never removed
+        if state in ("exited", "created", "dead"):
+            r, _ = tools["docker"]("rm", cid)  # no -v: a container's anonymous volumes stay and show up as volume rows
             removed += r == 0
-    lines.append(f"Removed {removed} stopped or leftover test container(s).")
-    rc, o = tools["docker"]("image", "prune", "-a", "-f", "--filter", "until=720h")
-    m = re.search(r"Total reclaimed space:\s*(.+)", o)
-    lines.append(f"Pruned images unused for 30 days; reclaimed {m.group(1).strip() if m else 'nothing'}." if rc == 0 else f"Image prune failed: {o[:120]}.")
+    lines.append(f"Removed {removed} stopped container(s).")
+    # `until` is the image's build age, not its last use; `rmi` without -f skips any image a container uses
+    rc, o = tools["docker"]("image", "ls", "-a", "--filter", "until=720h", "--format", "{{.ID}}\t{{.Repository}}")
+    imgs = {x.split("\t")[0] for x in o.splitlines() if x.count("\t") == 1 and not x.split("\t")[1].startswith(SUPA_IMG)} if rc == 0 else set()
+    gone = sum(tools["docker"]("rmi", i)[0] == 0 for i in sorted(imgs))
+    lines.append(f"Removed {gone} unused image(s) built over 30 days ago (Supabase images are kept)." if rc == 0 else f"Image list failed: {o[:120]}.")
     ids = project_ids(d)
     rc, o = tools["docker"]("ps", "--format", "{{.Names}}")
     for pid in sorted({n[len("supabase_db_"):] for n in o.splitlines() if n.startswith("supabase_db_")} if rc == 0 else ()):
@@ -115,7 +118,8 @@ def tidy(d, tools, now=None):
     rc, o = tools["docker"]("system", "df", "-v", "--format", "{{json .Volumes}}")
     try:
         for v in (json.loads(o) if rc == 0 else None) or []:
-            if int(v.get("Links") or 0) == 0 and VOL_OK.match(v.get("Name", "")):
+            # a Supabase stack's volume is the data of a stack just stopped, never "unused"
+            if int(v.get("Links") or 0) == 0 and VOL_OK.match(v.get("Name", "")) and "com.supabase.cli.project" not in (v.get("Labels") or ""):
                 vols.append({"name": v["Name"], "size": v.get("Size") or "unknown size"})
     except (ValueError, TypeError, AttributeError):
         lines.append("Could not read the volume list.")
