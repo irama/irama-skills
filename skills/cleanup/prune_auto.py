@@ -71,7 +71,40 @@ def remote_branch_safe(main, branch, default):
     return D.git(main, "merge-base", "--is-ancestor", sha, f"origin/{default}")[0] == 0
 
 
-ARTEFACT_DIRS = {"node_modules", ".next", "dist", "build", ".cache", "__pycache__", ".venv", "venv", ".turbo", "coverage"}
+ARTEFACT_DIRS = {"node_modules", ".next", "dist", "build", ".cache", "__pycache__", ".venv", "venv", ".turbo", "coverage",
+                 ".next-test", "playwright-report", "test-results", ".pnpm-store", ".vitest", ".temp"}
+# Files and folders a tool writes again on the next install, build or test run.
+ARTEFACT_FILES = {".DS_Store", "next-env.d.ts"}
+ARTEFACT_SUFFIXES = (".pyc", ".tsbuildinfo")
+ARTEFACT_PATHS = {(".husky", "_"), (".agent-surface", "conformance.json"), (".agent-surface", "vitest.json"),
+                  ("reports", "mutation")}
+
+
+def is_artefact(parts):
+    # any `.next*` folder is a Next build output (`.next`, `.next-test`, a NEXT_DIST_DIR such as `.next-pages`)
+    return (bool(set(parts) & ARTEFACT_DIRS) or any(p.startswith(".next-") for p in parts)
+            or parts[-1] in ARTEFACT_FILES or parts[-1].endswith(ARTEFACT_SUFFIXES)
+            or any(parts[:len(p)] == p for p in ARTEFACT_PATHS))
+
+
+def same_as_main(main, path, rel):
+    a, b = Path(path, rel), Path(main, rel)
+    try:
+        return a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def folder_is_safe(main, path, rel):
+    """A folder entry (git lists an all-ignored folder as one entry): safe when every file inside it is an
+    artefact or byte-identical to the main checkout's copy. An empty folder is safe."""
+    for dp, dns, fns in os.walk(Path(path, rel)):
+        here = Path(dp).relative_to(path).parts
+        dns[:] = [d for d in dns if not is_artefact(here + (d,))]
+        for f in fns:
+            if not is_artefact(here + (f,)) and not same_as_main(main, path, os.path.join(*here, f)):
+                return False
+    return True
 
 
 def unsafe_ignored(main, path):
@@ -82,15 +115,14 @@ def unsafe_ignored(main, path):
     bad = []
     for rel in filter(None, o.split("\0")):
         parts = Path(rel.rstrip("/")).parts
-        if set(parts) & ARTEFACT_DIRS or parts[-1] in (".DS_Store",) or parts[-1].endswith(".pyc"):
+        if is_artefact(parts):
             continue
-        a, b = Path(path, rel), Path(main, rel)
-        try:
-            if a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes():
-                continue
-        except OSError:
-            pass
-        bad.append(rel)
+        a = Path(path, rel)
+        if a.is_dir() and not a.is_symlink():
+            if not folder_is_safe(main, path, rel.rstrip("/")):
+                bad.append(rel)
+        elif not same_as_main(main, path, rel):
+            bad.append(rel)
     return bad
 
 
