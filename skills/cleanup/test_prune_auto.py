@@ -161,9 +161,11 @@ def main():
           and "kept" in sq["did"], sq)
 
     # review fixes: ignored secrets, nested parent in another repo, non-dict Orca reply
-    open(git(a, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"), "a").write(".env.local\nnode_modules/\n")
+    open(git(a, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"), "a").write(
+        ".env.local\nnode_modules/\n.husky/_/\nnext-env.d.ts\n*.tsbuildinfo\n.next-test/\nplaywright-report/\n"
+        ".agent-surface/conformance.json\n.scratch/\n.next-pages/\n/reports/\n")
     open(os.path.join(a, ".env.local"), "w").write("SAME=1\n")
-    for n in ("secret", "twin", "nest", "orcalist"):
+    for n in ("secret", "twin", "nest", "orcalist", "regen"):
         wt(n)
         commit(P(n), "f-" + n)
         git(a, "merge", "--no-ff", "-q", "-m", "merge " + n, n)
@@ -173,6 +175,11 @@ def main():
     open(os.path.join(P("twin"), ".env.local"), "w").write("SAME=1\n")
     os.makedirs(os.path.join(P("twin"), "node_modules"))
     open(os.path.join(P("twin"), "node_modules", "x.js"), "w").write("x")
+    for rel in (".husky/_/h", "next-env.d.ts", "tsconfig.tsbuildinfo", ".next-test/x", "playwright-report/i.html",
+                ".agent-surface/conformance.json", ".next-pages/dev/x", "reports/mutation/mutation.json"):
+        os.makedirs(os.path.dirname(os.path.join(P("regen"), rel)), exist_ok=True)
+        open(os.path.join(P("regen"), rel), "w").write("x")
+    os.makedirs(os.path.join(P("regen"), ".scratch", "empty", "inner"))
     orca_map[os.path.realpath(P("orcalist"))] = {"id": "card-orcalist", "repoId": "r", "isUnread": False, "isPinned": False,
                                                  "lastActivityAt": (time.time() - 5 * 3600) * 1000}
 
@@ -190,6 +197,8 @@ def main():
           os.path.isdir(P("secret")) and G(d3, "secret")["group"] == "Abandoned" and ".env.local" in G(d3, "secret")["reason"], G(d3, "secret"))
     check("identical .env.local plus node_modules does not block removal",
           not os.path.isdir(P("twin")) and any(x["name"] == "a/wt-twin" for x in res3["pruned"]), res3)
+    check("regenerable build and test output plus an empty ignored folder do not block removal",
+          not os.path.isdir(P("regen")) and any(x["name"] == "a/wt-regen" for x in res3["pruned"]), res3)
     check("a candidate nested in a worktree of another repo is kept",
           os.path.isdir(P("nest")) and any(x["name"] == "a/wt-nest" for x in res3["skipped"]), res3["skipped"])
     check("a non-dict Orca reply does not crash and the removal is recorded",
