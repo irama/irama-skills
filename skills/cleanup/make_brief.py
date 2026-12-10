@@ -12,6 +12,7 @@ Read-only: git reads, register reads, transcript streaming. Nothing on disk chan
 import argparse
 import html
 import importlib.util
+import gzip
 import json
 import os
 import re
@@ -153,7 +154,7 @@ def excerpt(transcript):
     """First user message and last assistant message, streamed, each capped."""
     first, last = None, None
     try:
-        with open(transcript, encoding="utf-8", errors="ignore") as fh:
+        with _open_text(transcript) as fh:
             for line in fh:
                 if '"type":"user"' not in line and '"type":"assistant"' not in line:
                     continue
@@ -174,6 +175,13 @@ def excerpt(transcript):
     return {"transcript": transcript, "first_user": (first or "")[:EXCERPT_CAP], "last_assistant": (last or "")[:EXCERPT_CAP]}
 
 
+def _open_text(p):
+    """Read a transcript as text; a .gz one is streamed, never unzipped to disk."""
+    if str(p).endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8", errors="ignore")
+    return open(p, encoding="utf-8", errors="ignore")
+
+
 def encode(p):
     return re.sub(r"[^A-Za-z0-9]", "-", p)
 
@@ -187,11 +195,12 @@ def find_session(w, main, home, register_sessions):
     proj = home / ".claude" / "projects"
     cands = []
     for d in dict.fromkeys([encode(w["path"]), encode(main)]):
-        cands += [p for p in (proj / d).glob("*.jsonl") if p.stat().st_mtime >= born]
+        for ext in ("*.jsonl", "*.jsonl.gz"):
+            cands += [p for p in (proj / d).glob(ext) if p.stat().st_mtime >= born]
     needle = f'"cwd":"{w["path"]}'
     for p in sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[:MAX_TRANSCRIPTS]:
         try:
-            with open(p, encoding="utf-8", errors="ignore") as fh:
+            with _open_text(p) as fh:
                 if any(needle in line for line in fh):
                     return str(p)
         except OSError:

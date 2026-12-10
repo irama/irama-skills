@@ -84,6 +84,15 @@ def test_abandoned_inputs(tmp):
     check("closing note naming the branch found", [Path(p).name for p in row["closings"]] == ["x.md"], row["closings"])
     s = row["session"] or {}
     check("session that entered the worktree found from the parent's folder", s.get("transcript", "").endswith("s1.jsonl"))
+    # The same session after compression: the plain file is gone, only .jsonl.gz is left.
+    import gzip
+    plain = pd / "s1.jsonl"
+    with gzip.open(str(plain) + ".gz", "wt") as gz:
+        gz.write(plain.read_text())
+    plain.unlink()
+    gs = M.abandoned_row(repo, repo["worktrees"][1], home, [])["session"] or {}
+    check("session found after its file is gzipped", gs.get("transcript", "").endswith("s1.jsonl.gz"), gs)
+    check("gzipped session still gives the last reply", gs.get("last_assistant") == "Stopped: waiting on you.", gs)
     check("first user message capped at 2,000 chars", len(s.get("first_user", "")) == M.EXCERPT_CAP)
     check("last assistant message is the last one", s.get("last_assistant") == "Stopped: waiting on you.")
     check("handoff makes Resume the default", row["recommendation"] == M.RESUME, row["recommendation"])

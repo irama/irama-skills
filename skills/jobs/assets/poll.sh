@@ -652,7 +652,7 @@ print(max(ids) if ids else "", d.get("session_id") or "")
       # A thread resumed by hand (the card's Open thread link) writes its transcript; leave it be.
       if [ -n "$sess" ]; then
         live=0
-        for t in "$HOME"/.claude/projects/*/"$sess".jsonl; do
+        for t in "$HOME"/.claude/projects/*/"$sess".jsonl "$HOME"/.claude/projects/*/"$sess".jsonl.gz; do
           [ -f "$t" ] && [ $(( $(date +%s) - $(mtime "$t") )) -lt 180 ] && live=1
         done
         [ "$live" = 0 ] || continue
