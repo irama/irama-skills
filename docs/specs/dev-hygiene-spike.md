@@ -1,6 +1,6 @@
 # Spike: three Orca unknowns (dev hygiene, area A)
 
-**The call:** an outside shell can remove a clean Orca worktree without `--force` in both chat states (open and idle, and closed), so the drain needs no human gate and no force flag. The price: the worktree folder setting moved only new worktrees (existing cards stay where they are), and a `parked` board column cannot be created from the CLI, so area I waits on a one-time click by the owner in the board's settings menu, which this spike could not drive without taking over the screen.
+**The call:** an outside shell removed a clean Orca worktree without `--force` in two states: a finished chat left open, and a chat closed by its tab. A currently running agent turn was not tested. The worktree folder setting moves only new worktrees. A board column named `parked` can be created in the board's settings pop-up (not from the CLI), and its status id is `status-5`.
 
 Run on 10 December 2026 against the live Orca app. Paths below use `~` for the home folder. Throwaway workspaces were made from throwaway branches of this repo (`spike/throwaway-*`), held nothing of value, and are all removed (branches deleted, folders gone, card count back to 41).
 
@@ -51,7 +51,7 @@ The card and the folder were both gone afterwards, the branch was deleted, and t
 
 ### State (b): chat closed by the card's close action
 
-The chat tab was closed in the Orca window (middle-click on the chat tab, whose control is named "Close tab"; the right-click menu needs the foreground). Just before the close the agent list showed one `done` chat, the same shape as above. After it, `orca agent list --worktree path:<p>` returned an empty list. Result of the same command:
+The chat tab was closed in the Orca window (middle-click on the chat tab, whose control is named "Close tab"; the right-click menu needs the foreground). Just before the close the agent list showed one `done` chat, the same shape as above. After it, `orca agent list --worktree path:<p>` returned an empty list. The raw outputs for state (b) were not saved, so they are not pasted here; only state (a) output was kept. Result of the same command:
 
     {
       "id": "8164ffad-4138-4131-86f3-c9af3d77a444",
@@ -110,7 +110,12 @@ So the drain can treat `selector_not_found` (exit 1) as "already gone".
 
 ## 2. The worktree folder setting
 
-Card count from `orca worktree list --json` (`result.totalCount`): **41 before, 41 after**, and the set of worktree ids was identical (compared in code). An existing card (`Open trashed notes`) still answered `orca worktree show`.
+Card count from `orca worktree list --json` (`result.totalCount`): **41 before, 41 after**, and the set of worktree ids was identical (compared in code).
+
+Output of `orca worktree list --json`, trimmed to the count, from the saved files taken at 19:32 (before) and 19:34 (after) AEST:
+
+    before: {"ok": true, "result": {"totalCount": 41}}
+    after:  {"ok": true, "result": {"totalCount": 41}} An existing card (`Open trashed notes`) still answered `orca worktree show`.
 
 Steps (Settings screen only, driven with `orca-computer-use`; no database or settings file was touched): Settings, General, Workspaces, Workspace folder, field "Workspace directory". The first attempt with `set-value` showed the new text in the field but did not save (a new worktree still landed in the old folder). Clicking the field, selecting all, typing `~/LOCAL-DEV/orca-workspaces` (as an absolute path) and pressing Return saved it. Proof: a new throwaway worktree was created at `~/LOCAL-DEV/orca-workspaces/irama-skills/spike-throwaway-d`, where before the change new ones landed in `~/orca/workspaces/irama-skills/`. Existing worktrees stay in `~/orca/workspaces/`; only new ones move. The "Apply to" box stayed at "Client default". The setting was left at the new value. Three threads were working at the time.
 
@@ -120,12 +125,19 @@ No CLI route creates a column. `orca worktree set --workspace-status parked` is 
 
     Unknown workspace status "parked". The board will show this workspace under "In progress" (in-progress). Valid status ids: todo, in-progress, in-review, completed. The requested value was saved.
 
-The Workspace board (sidebar toggle "Workspace board") has a "Workspace board settings" pop-up button, which probably holds column editing. Opening a pop-up menu needs the app in the foreground, which `orca-computer-use` refuses without the owner's agreement, and the Settings search for "column" finds nothing. So no column was created and no column id exists yet.
+The Workspace board (sidebar toggle "Workspace board") has a gear button, "Workspace board settings". It opens a pop-up with a "Statuses" list (Todo, In progress, In review, Done) and an "Add status" button. Opening the pop-up needs the app in the foreground, which the owner's orchestrator authorised for this fix. Steps: Add status (creates "Status 5"), rename it to `parked`, close. No database or settings file was touched. Card count from `orca worktree list --json` stayed 41 before and after; no card was lost.
 
-**Next for area I:** the owner opens the board, clicks "Workspace board settings", and adds a column named `parked`. Then `orca worktree set ... --workspace-status parked` stops warning, and the id is confirmed. Until then area I stops, as the spec says.
+**Column id: `status-5`.** The id is assigned by Orca on creation and does not follow the name. Proof, on a throwaway worktree (`spike-throwaway-fix`, since removed):
+
+    $ orca worktree set --worktree path:<throwaway> --workspace-status parked
+    warning: Unknown workspace status "parked". The board will show this workspace under "In progress" (in-progress). Valid status ids: todo, in-progress, in-review, completed, status-5. The requested value was saved.
+
+Setting `--workspace-status status-5` printed no warning. So area I must use the id `status-5`, not the name `parked`. The earlier `--workspace-status parked` call in this spike went to the throwaway worktree `spike-throwaway-e` (since removed), so no real card holds that value.
+
+Side effect to know: a stray Return key press re-triggered "Add status" once and made an extra "Status 6". It was deleted with its Remove button. The column list now holds the four defaults plus `parked`.
 
 ## Effect on later tickets
 
 - Area C (removal queue): the drain may run `rm` without `--force` in both states; treat `selector_not_found` as done.
-- Area I (parked column): blocked on the one-time column creation above.
+- Area I (parked column): unblocked. Use status id `status-5` (column name `parked`).
 - New worktrees now land in `~/LOCAL-DEV/orca-workspaces/<repo>/`. Code that assumes `~/orca/workspaces` must use `path` from `orca worktree list --json`.
