@@ -12,6 +12,7 @@ Read-only: git reads, register reads, transcript streaming. Nothing on disk chan
 import argparse
 import html
 import importlib.util
+import gzip
 import json
 import os
 import re
@@ -31,6 +32,7 @@ ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
 
 PUSH_NOW, PUSH_LATER, HOLD = "Push now", "Push when the running work lands", "Hold, ask me again next cleanup"
 RESUME, MERGE, PARK, DELETE = "Resume from its handoff", "Merge and push", "Park for 30 days", "Delete"
+REMOVE_VOL, KEEP_VOL = "Remove this volume", "Keep it"
 HELD_STATES = {"waiting-on-user", "blocked"}
 LABELS = ["For you", "What the change does", "How far it got", "Why it stopped", "Recommended"]
 
@@ -152,7 +154,7 @@ def excerpt(transcript):
     """First user message and last assistant message, streamed, each capped."""
     first, last = None, None
     try:
-        with open(transcript, encoding="utf-8", errors="ignore") as fh:
+        with _open_text(transcript) as fh:
             for line in fh:
                 if '"type":"user"' not in line and '"type":"assistant"' not in line:
                     continue
@@ -173,6 +175,13 @@ def excerpt(transcript):
     return {"transcript": transcript, "first_user": (first or "")[:EXCERPT_CAP], "last_assistant": (last or "")[:EXCERPT_CAP]}
 
 
+def _open_text(p):
+    """Read a transcript as text; a .gz one is streamed, never unzipped to disk."""
+    if str(p).endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8", errors="ignore")
+    return open(p, encoding="utf-8", errors="ignore")
+
+
 def encode(p):
     return re.sub(r"[^A-Za-z0-9]", "-", p)
 
@@ -186,11 +195,12 @@ def find_session(w, main, home, register_sessions):
     proj = home / ".claude" / "projects"
     cands = []
     for d in dict.fromkeys([encode(w["path"]), encode(main)]):
-        cands += [p for p in (proj / d).glob("*.jsonl") if p.stat().st_mtime >= born]
+        for ext in ("*.jsonl", "*.jsonl.gz"):
+            cands += [p for p in (proj / d).glob(ext) if p.stat().st_mtime >= born]
     needle = f'"cwd":"{w["path"]}'
     for p in sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[:MAX_TRANSCRIPTS]:
         try:
-            with open(p, encoding="utf-8", errors="ignore") as fh:
+            with _open_text(p) as fh:
                 if any(needle in line for line in fh):
                     return str(p)
         except OSError:
@@ -219,20 +229,85 @@ def abandoned_options(w, handoffs, commits):
     return opts
 
 
+def never_moved_safe(w):
+    """A clean, never-moved branch with no nested worktree: Delete loses no commit.
+    Only called on Abandoned rows, and Abandoned is the evidence of no live session (live_reason found none).
+    This deliberately drops the classifier's 3-day folder-age rule (discover.py NEVER_MOVED_DAYS) for these rows:
+    that rule protected brand-new threads, and the live-session check already does. Ignored secret files are
+    not a blocker: apply.py's Delete path moves them to kept/. An unknown creation point (None) never qualifies."""
+    return bool(w.get("branch") and not w.get("detached") and not w.get("status_failed")
+                and w.get("commits_since_creation") == 0
+                and w.get("dirty_count") == 0 and w.get("untracked_count") == 0 and not w.get("has_nested"))
+
+
 def delete_safe(w):
-    """True only when Delete loses no commit: classify said so, or a branch that moved has every commit
-    on the remote default. A never-moved branch the classifier did not mark Delete stays unsafe (a new thread)."""
-    if w.get("recommendation") == DELETE:
+    """True only when Delete loses no commit: classify said so, the branch never moved (never_moved_safe), or a
+    branch that moved has every commit on the remote default."""
+    if w.get("recommendation") == DELETE or never_moved_safe(w):
         return True
     clean = w.get("dirty_count") == 0 and w.get("untracked_count") == 0
     return bool(clean and w.get("branch") and w.get("commits_since_creation")
                 and w.get("ahead_of_remote_default") == 0)
 
 
+def closing_decides(row):
+    """A never-moved row the classifier did not mark Delete: a closing note means the thread finished, so Delete."""
+    return bool(row.get("never_moved") and not row.get("classified_delete") and row.get("closings")
+                and row["delete_safe"] and DELETE in row["options"])
+
+
 def default_recommendation(row):
     if row["delete_safe"] and DELETE in row["options"]:
-        return DELETE
+        if not row.get("never_moved") or row.get("classified_delete") or row.get("closings"):
+            return DELETE
     return RESUME if RESUME in row["options"] else PARK
+
+
+PARKED_STATUS = "status-5"  # the board column named "parked": Orca assigns ids, so the name does not work (dev-hygiene-spike.md)
+IN_REVIEW_STATUS = "in-review"
+
+
+def _orca_set(path, status):
+    r = subprocess.run(["orca", "worktree", "set", "--worktree", f"path:{path}", "--workspace-status", status, "--json"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode:
+        raise RuntimeError((r.stdout + r.stderr).strip()[:200])
+
+
+orca_set = _orca_set  # tests swap in a fake
+
+
+def set_orca_status(w, status):
+    """Move an Orca worktree's board card. Non-Orca rows make no call. A failure never fails the caller: log it."""
+    if not (w.get("orca_managed") or w.get("orca")):
+        return True
+    try:
+        orca_set(w["path"], status)
+        return True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"orca status {status} for {w['path']} failed: {e}", file=sys.stderr)
+        return False
+
+
+def end_parks(d, home):
+    """The one place a park ending is handled: move the Orca card to in-review, then drop the ended entry
+    from parked.json so a later rebuild cannot undo a column the user picked by hand. A failed call keeps the entry for a retry."""
+    ended = [w for r in d["repos"] for w in r["worktrees"] if w.get("park_expired")]
+    if not ended:
+        return
+    f = home / ".claude" / "cleanup" / "parked.json"
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, list):
+        return
+    done = {os.path.realpath(w["path"]) for w in ended if set_orca_status(w, IN_REVIEW_STATUS)}
+    keep = [p for p in data if os.path.realpath(p.get("path") or "") not in done]
+    if len(keep) != len(data):
+        tmp = f.with_name(f.name + ".new")
+        tmp.write_text(json.dumps(keep, indent=1))
+        os.replace(tmp, f)
 
 
 def abandoned_row(repo, w, home, register_sessions):
@@ -251,7 +326,8 @@ def abandoned_row(repo, w, home, register_sessions):
            "last_commit_ts": w.get("last_commit_ts"), "log": (log or "").rstrip(),
            "handoffs": handoffs, "closings": find_closings(w, home),
            "session": excerpt(tr) if tr else None, "diff": diff_of(w["path"], base),
-           "delete_safe": delete_safe(w)}
+           "delete_safe": delete_safe(w), "never_moved": never_moved_safe(w),
+           "classified_delete": w.get("recommendation") == DELETE}
     row["options"] = abandoned_options(w, handoffs, row["commits"])
     row["recommendation"] = default_recommendation(row)
     return row
@@ -314,7 +390,9 @@ def write_prompt(row, run_dir):
     text = PROMPT.format(
         answer=answer, options=", ".join(f'"{o}"' for o in row["options"]), merge=MERGE, park=PARK,
         resume_rule=f'"{RESUME}" when a handoff exists.' if RESUME in row["options"] else "",
-        delete_rule=(f'"{DELETE}" is allowed: no commit would be lost.' if row["delete_safe"] and DELETE in row["options"]
+        delete_rule=((f'"{DELETE}" is allowed: the branch never moved, so no commit would be lost. Pick it when the session '
+                      f'shows the work finished or abandoned with nothing left to keep.' if row.get("never_moved") else
+                      f'"{DELETE}" is allowed: no commit would be lost.') if row["delete_safe"] and DELETE in row["options"]
                      else f'Never "{DELETE}": it would lose work nobody has read.'),
         repo=row["repo"], path=row["path"], branch=row["branch"] or "none (detached)", tip=row["tip"],
         reason=row["reason"], dirty_count=row["dirty_count"], untracked=row["untracked_count"],
@@ -339,9 +417,10 @@ def running_row(repo, w):
 def build_rows(d, run_dir, run_id, self_cwd, home=None):
     home = home or Path.home()
     regs = load_register_sessions(home)
+    end_parks(d, home)
     rows = {"run_id": run_id, "brief_id": f"cleanup-{run_id}", "generated": time.strftime("%Y-%m-%d %H:%M"),
             "counts": d["counts"], "groups": d["groups"], "running": [], "pruned": [], "push": [], "abandoned": [],
-            "skipped": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}
+            "skipped": [], "docker": docker_of(run_dir), "volumes": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}
     for r in d["repos"]:
         if r["fetch_failed"]:
             rows["fetch_failed"].append(Path(r["path"]).name)
@@ -365,7 +444,17 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
                 rows["abandoned"].append(row)
         if r.get("push"):
             rows["push"].append(push_row(r, self_cwd))
+    rows["volumes"] = [{"key": f"vol-{slug(v['name'])}", "name": v["name"], "size": v["size"], "options": [REMOVE_VOL, KEEP_VOL],
+                        "recommendation": KEEP_VOL} for v in rows["docker"].get("volumes", [])]
     return rows
+
+
+def docker_of(run_dir):
+    """The Docker step's report (docker_tidy.py writes it before the rows). Absent file: the step did not run."""
+    try:
+        return json.loads((Path(run_dir) / "docker.json").read_text())
+    except (OSError, ValueError):
+        return {"skipped": True, "lines": ["The Docker step did not run this week."], "volumes": []}
 
 
 # ── the brief ────────────────────────────────────────────────────────────────
@@ -391,6 +480,8 @@ def read_answer(row):
         rec = None
     if rec == RESUME and not row["handoffs"]:
         rec = None
+    if closing_decides(row) and rec in (None, PARK, RESUME):  # the owner's rule: a closing note overrides Park or Resume
+        rec = DELETE
     return got, rec or default_recommendation(row)
 
 
@@ -526,6 +617,7 @@ def results_call(results):
              (n("waiting"), f"left {n('waiting')} push(es) waiting for running work"),
              (n("launched"), f"started {n('launched')} thread(s) in Orca from handoffs"),
              (n("bubble"), f"started no thread for {n('bubble')} resume row(s) and sent each as a done bubble with its command"),
+             (n("volume removed"), f"removed {n('volume removed')} Docker volume(s) you ticked"), (n("kept"), f"kept {n('kept')} Docker volume(s)"),
              (n("unsupported"), f"did nothing for {n('unsupported')} that cleanup cannot run")]
     parts = [t for c, t in parts if c] or ["did nothing"]
     bad = n("failed") + n("refused")
@@ -658,6 +750,18 @@ Each row says what the work was for, what the change does, how far it got and wh
     if not ab:
         md.append("\nNothing looks abandoned.\n")
 
+    vols = rows.get("volumes", [])
+    dk = rows.get("docker") or {"lines": [], "volumes": []}
+    md.append("\n# Docker\n\nDocker is tidied on its own each week. Cleanup never removes a volume unless you tick it.\n")
+    md.append(f"\n## Docker tidy-up :: {plural(len(vols), 'unused volume')}\n")
+    md.append("\n".join("- " + plain(x) for x in dk["lines"]) + "\n")
+    for v in vols:
+        md.append(answered(results, v["key"], q, f"Remove the unused Docker volume {plain(v['name'])}?", plain(v["size"])))
+        md.append(outcome_md(results[v["key"]]) if results else choices(
+            v["key"], v["options"], v["recommendation"],
+            {REMOVE_VOL: f"frees {plain(v['size'])} and the data in it is gone for good. Certain: no container uses it now",
+             KEEP_VOL: "costs the disk space it holds. Buys time to check what is in it"}))
+        q += 1
     md.append("""
 # Words used here
 

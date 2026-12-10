@@ -161,6 +161,21 @@ def main():
     check("only refs/remotes/origin/main changed", changed == {"refs/remotes/origin/main"}, changed)
     check("failed-fetch repo refs untouched", refs(c) == c_before)
 
+    # latest_cwd reads a gzipped transcript (last cwd wins), plain still works.
+    import gzip, importlib.util
+    spec = importlib.util.spec_from_file_location("discover_mod", TOOL)
+    dm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dm)
+    with tempfile.TemporaryDirectory() as td:
+        body = b'{"cwd":"/first"}\n{"x":1}\n{"cwd":"/last"}\n'
+        gz = os.path.join(td, "s.jsonl.gz")
+        with gzip.open(gz, "wb") as fh:
+            fh.write(body)
+        pl = os.path.join(td, "s.jsonl")
+        open(pl, "wb").write(body)
+        check("latest_cwd gz -> last cwd", dm.latest_cwd(gz) == "/last", dm.latest_cwd(gz))
+        check("latest_cwd plain -> last cwd", dm.latest_cwd(pl) == "/last")
+
     print("PASS" if not FAILS else f"FAILED: {FAILS}")
     return 1 if FAILS else 0
 

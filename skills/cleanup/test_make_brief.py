@@ -84,6 +84,15 @@ def test_abandoned_inputs(tmp):
     check("closing note naming the branch found", [Path(p).name for p in row["closings"]] == ["x.md"], row["closings"])
     s = row["session"] or {}
     check("session that entered the worktree found from the parent's folder", s.get("transcript", "").endswith("s1.jsonl"))
+    # The same session after compression: the plain file is gone, only .jsonl.gz is left.
+    import gzip
+    plain = pd / "s1.jsonl"
+    with gzip.open(str(plain) + ".gz", "wt") as gz:
+        gz.write(plain.read_text())
+    plain.unlink()
+    gs = M.abandoned_row(repo, repo["worktrees"][1], home, [])["session"] or {}
+    check("session found after its file is gzipped", gs.get("transcript", "").endswith("s1.jsonl.gz"), gs)
+    check("gzipped session still gives the last reply", gs.get("last_assistant") == "Stopped: waiting on you.", gs)
     check("first user message capped at 2,000 chars", len(s.get("first_user", "")) == M.EXCERPT_CAP)
     check("last assistant message is the last one", s.get("last_assistant") == "Stopped: waiting on you.")
     check("handoff makes Resume the default", row["recommendation"] == M.RESUME, row["recommendation"])
@@ -105,13 +114,66 @@ def test_rules():
     check("running work defers the push", M.push_recommendation([], ["x"]) == M.PUSH_LATER)
     check("nothing running: push now", M.push_recommendation([], []) == M.PUSH_NOW)
     new = wt_facts("/x", "b", "t", commits_since_creation=0, ahead_of_remote_default=0)
-    check("never-moved branch the classifier did not mark Delete is unsafe", not M.delete_safe(new))
+    check("never-moved, clean, nested-free branch is delete-safe whatever its folder age", M.delete_safe(new))
     check("classifier Delete is safe", M.delete_safe(dict(new, recommendation="Delete")))
     check("reflog expired: never safe", not M.delete_safe(wt_facts("/x", "b", "t", commits_since_creation=None,
                                                                   ahead_of_remote_default=0)))
     det = wt_facts("/x", None, "t", detached=True)
     check("detached: no Delete, no Merge", M.abandoned_options(det, [], 2) == [M.PARK])
     check("nested: no Delete", M.DELETE not in M.abandoned_options(wt_facts("/x", "b", "t", has_nested=True), [], 1))
+
+
+def test_never_moved():
+    base = wt_facts("/x", "b", "t", commits_since_creation=0, ahead_of_remote_default=0)
+    for name, kw in [("dirty", {"dirty_count": 2}), ("untracked", {"untracked_count": 1}), ("nested", {"has_nested": ["/y"]}),
+                     ("unknown creation point", {"commits_since_creation": None}), ("detached", {"detached": True}),
+                     ("git status failed", {"status_failed": True})]:
+        check(f"never-moved but {name}: not delete-safe", not M.delete_safe(dict(base, **kw)), kw)
+    check("Running never reaches here: a moved, unmerged branch is not delete-safe",
+          not M.delete_safe(dict(base, commits_since_creation=1, ahead_of_remote_default=1)))
+    row = {"delete_safe": True, "never_moved": True, "classified_delete": False, "options": [M.PARK, M.DELETE],
+           "handoffs": [], "closings": [], "answer_path": None}
+    check("no closing note, no writer answer: not pre-ticked Delete", M.default_recommendation(row) == M.PARK)
+    check("closing note: build-time default is Delete", M.default_recommendation(dict(row, closings=["c.md"])) == M.DELETE)
+    check("classifier Delete keeps Delete without a note", M.default_recommendation(dict(row, classified_delete=True)) == M.DELETE)
+    with tempfile.TemporaryDirectory() as t:
+        a = Path(t) / "a.md"
+        a.write_text("Recommended: Park for 30 days\n")
+        check("writer Park with no closing note stays Park", M.read_answer(dict(row, answer_path=str(a)))[1] == M.PARK)
+        check("writer Park plus a closing note becomes Delete",
+              M.read_answer(dict(row, answer_path=str(a), closings=["c.md"]))[1] == M.DELETE)
+        a.write_text("Recommended: Resume from its handoff\n")
+        check("writer Resume plus a closing note becomes Delete",
+              M.read_answer(dict(row, answer_path=str(a), closings=["c.md"], handoffs=["h.md"],
+                                 options=[M.RESUME, M.PARK, M.DELETE]))[1] == M.DELETE)
+        a.write_text("Recommended: Delete\n")
+        check("writer Delete stands without a note", M.read_answer(dict(row, answer_path=str(a)))[1] == M.DELETE)
+        a.write_text("Recommended: Park for 30 days\n")
+        moved = dict(row, never_moved=False, delete_safe=False, closings=["c.md"], answer_path=str(a))
+        check("a row with commits keeps today's rule", M.read_answer(moved)[1] == M.PARK)
+
+
+def test_replay():
+    """Reads the 10 December run at test time (nothing copied in). Skipped when it is not on this machine."""
+    run = Path.home() / ".claude" / "cleanup" / "2026-12-10-1615"
+    if not (run / "rows.json").is_file() or not (run / "discover.json").is_file():
+        print("skip replay: run folder not present")
+        return
+    rows = json.loads((run / "rows.json").read_text())["abandoned"]
+    facts = {w["path"]: w for r in json.loads((run / "discover.json").read_text())["repos"] for w in r["worktrees"]}
+    ticked = []
+    for row in rows:
+        w = facts[row["path"]]
+        row = dict(row, delete_safe=M.delete_safe(w), never_moved=M.never_moved_safe(w),
+                   classified_delete=w.get("recommendation") == M.DELETE,
+                   answer_path=str(run / "abandoned" / f"{row['key']}.answer.md"))
+        if M.read_answer(row)[1] == M.DELETE:
+            ticked.append(row["name"])
+    print("replay pre-ticks Delete on:", sorted(ticked))
+    want = {"job-5343-job-inbox-triage-run", "job-5345-job-inbox-triage-run", "job-5347-job-inbox-triage-run",
+            "job-5348-job-inbox-triage-run", "job-5350-job-inbox-triage-run", "scad", "weakfish", "starfish"}
+    check("replay pre-ticks Delete on exactly the 8 never-moved rows the owner deleted", set(ticked) == want and len(ticked) == 8,
+          sorted(ticked))
 
 
 def sample_rows(tmp):
@@ -141,7 +203,7 @@ def test_brief(tmp):
     md = M.render(sample_rows(tmp), read_only=True)
     parts = re.findall(r"^# (.+)$", md, re.M)
     check("four parts in order, then definitions",
-          parts == ["Running", "Pruned", "Ready to push", "Looks abandoned", "Words used here"], parts)
+          parts == ["Running", "Pruned", "Ready to push", "Looks abandoned", "Docker", "Words used here"], parts)
     check("per-run brief id", "brief-id: cleanup-2026-11-27-1400" in md)
     groups = re.findall(r"<fieldset data-note-group.*?</fieldset>", md, re.S)
     check("one fieldset per decision row (1 push + 2 abandoned)", len(groups) == 3, len(groups))
@@ -231,6 +293,8 @@ def main():
     tmp = os.path.realpath(tempfile.mkdtemp())
     test_abandoned_inputs(tmp)
     test_rules()
+    test_never_moved()
+    test_replay()
     test_brief(tmp)
     test_costs()
     test_untrusted_text_cannot_escape(tmp)
