@@ -219,19 +219,37 @@ def abandoned_options(w, handoffs, commits):
     return opts
 
 
+def never_moved_safe(w):
+    """A clean, never-moved branch with no nested worktree: Delete loses no commit.
+    Only called on Abandoned rows, and Abandoned is the evidence of no live session (live_reason found none).
+    This deliberately drops the classifier's 3-day folder-age rule (discover.py NEVER_MOVED_DAYS) for these rows:
+    that rule protected brand-new threads, and the live-session check already does. Ignored secret files are
+    not a blocker: apply.py's Delete path moves them to kept/. An unknown creation point (None) never qualifies."""
+    return bool(w.get("branch") and not w.get("detached") and not w.get("status_failed")
+                and w.get("commits_since_creation") == 0
+                and w.get("dirty_count") == 0 and w.get("untracked_count") == 0 and not w.get("has_nested"))
+
+
 def delete_safe(w):
-    """True only when Delete loses no commit: classify said so, or a branch that moved has every commit
-    on the remote default. A never-moved branch the classifier did not mark Delete stays unsafe (a new thread)."""
-    if w.get("recommendation") == DELETE:
+    """True only when Delete loses no commit: classify said so, the branch never moved (never_moved_safe), or a
+    branch that moved has every commit on the remote default."""
+    if w.get("recommendation") == DELETE or never_moved_safe(w):
         return True
     clean = w.get("dirty_count") == 0 and w.get("untracked_count") == 0
     return bool(clean and w.get("branch") and w.get("commits_since_creation")
                 and w.get("ahead_of_remote_default") == 0)
 
 
+def closing_decides(row):
+    """A never-moved row the classifier did not mark Delete: a closing note means the thread finished, so Delete."""
+    return bool(row.get("never_moved") and not row.get("classified_delete") and row.get("closings")
+                and row["delete_safe"] and DELETE in row["options"])
+
+
 def default_recommendation(row):
     if row["delete_safe"] and DELETE in row["options"]:
-        return DELETE
+        if not row.get("never_moved") or row.get("classified_delete") or row.get("closings"):
+            return DELETE
     return RESUME if RESUME in row["options"] else PARK
 
 
@@ -251,7 +269,8 @@ def abandoned_row(repo, w, home, register_sessions):
            "last_commit_ts": w.get("last_commit_ts"), "log": (log or "").rstrip(),
            "handoffs": handoffs, "closings": find_closings(w, home),
            "session": excerpt(tr) if tr else None, "diff": diff_of(w["path"], base),
-           "delete_safe": delete_safe(w)}
+           "delete_safe": delete_safe(w), "never_moved": never_moved_safe(w),
+           "classified_delete": w.get("recommendation") == DELETE}
     row["options"] = abandoned_options(w, handoffs, row["commits"])
     row["recommendation"] = default_recommendation(row)
     return row
@@ -314,7 +333,9 @@ def write_prompt(row, run_dir):
     text = PROMPT.format(
         answer=answer, options=", ".join(f'"{o}"' for o in row["options"]), merge=MERGE, park=PARK,
         resume_rule=f'"{RESUME}" when a handoff exists.' if RESUME in row["options"] else "",
-        delete_rule=(f'"{DELETE}" is allowed: no commit would be lost.' if row["delete_safe"] and DELETE in row["options"]
+        delete_rule=((f'"{DELETE}" is allowed: the branch never moved, so no commit would be lost. Pick it when the session '
+                      f'shows the work finished or abandoned with nothing left to keep.' if row.get("never_moved") else
+                      f'"{DELETE}" is allowed: no commit would be lost.') if row["delete_safe"] and DELETE in row["options"]
                      else f'Never "{DELETE}": it would lose work nobody has read.'),
         repo=row["repo"], path=row["path"], branch=row["branch"] or "none (detached)", tip=row["tip"],
         reason=row["reason"], dirty_count=row["dirty_count"], untracked=row["untracked_count"],
@@ -391,6 +412,8 @@ def read_answer(row):
         rec = None
     if rec == RESUME and not row["handoffs"]:
         rec = None
+    if closing_decides(row) and rec in (None, PARK, RESUME):  # the owner's rule: a closing note overrides Park or Resume
+        rec = DELETE
     return got, rec or default_recommendation(row)
 
 
