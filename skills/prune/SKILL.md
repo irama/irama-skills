@@ -63,6 +63,7 @@ For `/prune all`, collect the skips and report them at the end — never remove 
 
 8. **Orca only: queue this thread's own worktree for removal, as the very last tool call, before the chat reply.** Orca refuses a chat removing its own workspace (`caller_session_in_target_workspace`, since 2026-12-02), so do not call `orca worktree rm` on it. If the thread's own worktree is a candidate, is Orca-managed and passed the guard:
    a) Run `bash "$HOME/.claude/scripts/localhost-dev.sh" kill-repo <path>`.
+   a2) Run `python3 "<skill-dir>/../threads/assets/orca_card.py" complete --session <session_id> <path>`. It moves the Orca card to `completed` and stops the Stop hook moving it back. It skips itself outside Orca and never fails.
    b) If the branch was pushed to origin, run `git push origin --delete <branch>`.
    c) Append one JSON line to `~/.claude/cleanup/pending-removals.jsonl` (create the folder if needed): `{"path", "repo", "branch", "tip", "session_id", "queued_at"}`. `repo` is the main checkout, `tip` is `git rev-parse HEAD` in the worktree, `session_id` is this chat's session id, `queued_at` is the UTC time as ISO 8601 with a `Z`.
    d) The launchd job `cleanup/drain_removals.py` (every 15 minutes) removes the worktree later, once the chat is quiet, the tip is unchanged, secrets are moved out and the tip is tagged. List this worktree under **Left behind** in the closing note (step 7) as "queued for removal by the drain job", so no note edit is needed.
