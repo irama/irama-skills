@@ -175,6 +175,18 @@ def main():
     mine = next(p for p in pj if p["path"] == P("park"))
     check("park: recorded with a 30 day end and nothing changed on disk",
           res3[k("park")]["status"] == "parked" and mine["until"] == (__import__("datetime").date.today() + __import__("datetime").timedelta(days=30)).isoformat() and mine["tip"] == G("park")["tip"] and os.path.isdir(P("park")), pj)
+    # Orca board column: park sets status-5, park end sets in-review, a non-Orca park makes no call
+    fake = []
+    MB.orca_set = lambda path, st: fake.append((path, st))
+    MB.set_orca_status({"path": "/x", "orca_managed": False}, MB.PARKED_STATUS)
+    check("park: non-Orca makes no orca call", fake == [], fake)
+    MB.set_orca_status({"path": "/x", "orca_managed": True}, MB.PARKED_STATUS)
+    check("park: Orca worktree is set to the parked column id", fake == [("/x", "status-5")], fake)
+    def boom(path, st): raise RuntimeError("orca down")
+    MB.orca_set = boom
+    MB.set_orca_status({"path": "/x", "orca_managed": True}, MB.PARKED_STATUS)  # must not raise
+    check("park: an Orca failure does not raise", True)
+    MB.orca_set = lambda path, st: fake.append((path, st))
     now = time.time()
     hidden = discover()
     check("park: the row is hidden next run", next(w for w in hidden["repos"][0]["worktrees"] if w["path"] == P("park"))["group"] == "Parked")
@@ -183,7 +195,12 @@ def main():
     back = discover()
     bw = next(w for w in back["repos"][0]["worktrees"] if w["path"] == P("park"))
     check("park: back after expiry, marked park expired", bw["group"] == "Abandoned" and bw.get("park_expired"), bw["group"])
-    brow = MB.abandoned_row(back["repos"][0], bw, home, [])
+    fake.clear()
+    brow = MB.abandoned_row(back["repos"][0], dict(bw, orca_managed=True), home, [])
+    check("park end: Orca card set to in-review", fake == [(P("park"), "in-review")], fake)
+    fake.clear()
+    MB.abandoned_row(back["repos"][0], dict(bw, orca_managed=False), home, [])
+    check("park end: non-Orca makes no call", fake == [], fake)
     check("park: the returned row says so", brow["reason"].startswith("park expired."), brow["reason"])
     mine["until"] = "2099-01-01"
     (home / ".claude/cleanup/parked.json").write_text(json.dumps(pj))

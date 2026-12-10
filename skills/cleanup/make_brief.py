@@ -253,7 +253,33 @@ def default_recommendation(row):
     return RESUME if RESUME in row["options"] else PARK
 
 
+PARKED_STATUS = "status-5"  # the board column named "parked": Orca assigns ids, so the name does not work (dev-hygiene-spike.md)
+IN_REVIEW_STATUS = "in-review"
+
+
+def _orca_set(path, status):
+    r = subprocess.run(["orca", "worktree", "set", "--worktree", f"path:{path}", "--workspace-status", status, "--json"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode:
+        raise RuntimeError((r.stdout + r.stderr).strip()[:200])
+
+
+orca_set = _orca_set  # tests swap in a fake
+
+
+def set_orca_status(w, status):
+    """Move an Orca worktree's board card. Non-Orca rows make no call. A failure never fails the caller: log it."""
+    if not (w.get("orca_managed") or w.get("orca")):
+        return
+    try:
+        orca_set(w["path"], status)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"orca status {status} for {w['path']} failed: {e}", file=sys.stderr)
+
+
 def abandoned_row(repo, w, home, register_sessions):
+    if w.get("park_expired"):
+        set_orca_status(w, IN_REVIEW_STATUS)  # the park ended and the row returns in this brief
     main = next((x["path"] for x in repo["worktrees"] if x.get("is_main")), repo["path"])
     name = Path(w["path"]).name
     base = merge_base(w["path"], repo, w["tip"]) if w.get("tip") else None
