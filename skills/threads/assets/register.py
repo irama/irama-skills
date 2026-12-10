@@ -179,8 +179,10 @@ def transcript_of(sess):
     sid = sess.get("session")
     if not sid:
         return None
-    for hit in (Path.home() / ".claude" / "projects").glob(f"*/{sid}.jsonl"):
-        return str(hit)
+    proj = Path.home() / ".claude" / "projects"
+    for ext in (".jsonl", ".jsonl.gz"):  # the plain file wins while both exist
+        for hit in proj.glob(f"*/{sid}{ext}"):
+            return str(hit)
     return None
 
 
@@ -567,6 +569,18 @@ def selftest():
             if got != want:
                 print(f"selftest FAIL: {label} — got {got!r}, want {want!r}")
                 ok = False
+
+        # 0. a session whose file was gzipped is still found by id
+        pd = STATE / "home" / ".claude" / "projects" / "p"
+        pd.mkdir(parents=True)
+        (pd / "zzz.jsonl.gz").write_bytes(b"")
+        _home = Path.home
+        Path.home = staticmethod(lambda: STATE / "home")
+        try:
+            check("gzipped transcript found by id", transcript_of({"session": "zzz", "transcript": "/nope"}),
+                  str(pd / "zzz.jsonl.gz"))
+        finally:
+            Path.home = _home
 
         # 1. a running process with a fresh transcript is live
         check("live thread", status["aaa"], "live")

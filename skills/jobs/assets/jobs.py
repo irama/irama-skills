@@ -37,6 +37,7 @@ a usage or config error.
 
 import argparse
 import fcntl
+import gzip
 import http.client
 import json
 import os
@@ -465,12 +466,14 @@ def resolved_session_dir(sid):
     back to JOBS_RUN_DIR / the current directory so a transcript-resolved worktree
     always wins over the poller's stale start-up cwd.
     """
-    logs = list((Path.home() / ".claude" / "projects").glob(f"*/{sid}.jsonl")) if sid else []
+    proj = Path.home() / ".claude" / "projects"
+    logs = (list(proj.glob(f"*/{sid}.jsonl")) or list(proj.glob(f"*/{sid}.jsonl.gz"))) if sid else []
     if not logs:
         return None
     cwds = []
     try:
-        with open(logs[0], encoding="utf-8", errors="ignore") as f:
+        with (gzip.open(logs[0], "rt", encoding="utf-8", errors="ignore") if logs[0].suffix == ".gz"
+              else open(logs[0], encoding="utf-8", errors="ignore")) as f:
             for line in f:
                 if '"cwd"' not in line:
                     continue
@@ -923,6 +926,14 @@ def selftest():
                     "malformed cwd line must be skipped, not fatal, and the worktree must win"
             finally:
                 del os.environ["JOBS_RUN_DIR"]
+
+            # The same session after compression: only the .jsonl.gz is left.
+            with gzip.open(str(transcript) + ".gz", "wt") as gz:
+                gz.write(transcript.read_text())
+            transcript.unlink()
+            assert resolved_session_dir(sid) == str(wt2), "a gzipped transcript must resolve the same folder"
+            transcript.write_text('{"cwd": "/tmp/x"}\n')
+            os.unlink(str(transcript) + ".gz")
 
             # A transcript with no usable "cwd" line at all resolves to None, so the
             # caller (cmd_claim / run_update) is the one that falls back to JOBS_RUN_DIR.
