@@ -44,6 +44,21 @@ Add `--json` when you need to reason over the output rather than show it.
 Read it back in one or two sentences — which threads matter, and what is stuck.
 Do not paste the whole table and stop there.
 
+## `/threads lost` — chats that vanished mid-turn
+
+```bash
+python3 <skill-dir>/assets/lost.py
+```
+
+Lists sessions from the last 14 days that ran in an Orca workspace, ended without
+a closing note or a `Committed`-or-later state line, and no longer show in
+`orca agent list`. Each entry gives the repo, the Orca name (if the workspace
+still exists), the first 120 characters of the first message, the last activity
+in AEST, and the recovery steps: open or recreate the workspace from its branch,
+start a chat, `/resume`, pick the session id. Entries cut off mid-turn come
+first. It ends with a pointer to `orca search "<words>"`. Read-only: it never
+resumes anything. Self-test: `python3 assets/lost.py --selftest`.
+
 ## `/threads <name>` — inspect one
 
 ```bash
