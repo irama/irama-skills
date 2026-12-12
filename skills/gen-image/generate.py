@@ -111,7 +111,7 @@ def upload(path: str, key: str) -> str:
 
 def as_url(ref: str, up) -> str:
     """A URL passes through; a local path is uploaded with `up`."""
-    if re.match(r"https?://", ref):
+    if re.match(r"https?://", ref, re.I):
         return ref
     p = os.path.expanduser(ref)
     if not os.path.isfile(p):
@@ -140,7 +140,8 @@ def build_body(a, up) -> dict:
         body["background"] = a.background
     if a.mask and not a.ref:
         sys.exit("--mask needs a --ref: the image to edit goes first")
-    refs = [as_url(r, up) for r in a.ref]
+    # Slice before uploading: refs past the 14 cap would be uploaded and then dropped.
+    refs = [as_url(r, up) for r in (a.ref if a.model == "mj" else a.ref[:14])]
     if a.mask:
         body["mask_url"] = as_url(a.mask, up)
     if refs:
@@ -166,6 +167,7 @@ def billed(st):
 
 def finish(a, key, task_id) -> None:
     """Poll the task, download the results, and always leave a `done` task-log line."""
+    logged = False  # a `done` line is written once; a later download failure must not add a second
     try:
         deadline = time.time() + a.timeout
         while time.time() < deadline:
@@ -181,6 +183,7 @@ def finish(a, key, task_id) -> None:
             urls = st.get("results") or []
             log_line(a.task_log, event="done", task_id=task_id, status=status,
                      results=len(urls), cost=billed(st))
+            logged = True
             if not urls:
                 sys.exit("Completed with no results: " + json.dumps(st)[:400])
             out = os.path.expanduser(a.out)
@@ -206,8 +209,9 @@ def finish(a, key, task_id) -> None:
     except SystemExit:
         raise
     except Exception as e:  # HTTPError/URLError/JSON/download failure after submit
-        log_line(a.task_log, event="done", task_id=task_id, status="error", results=0,
-                 cost=None)
+        if not logged:
+            log_line(a.task_log, event="done", task_id=task_id, status="error", results=0,
+                     cost=None)
         sys.exit("Task %s failed after submit (%s: %s); it may still finish, poll %s/tasks/%s"
                  % (task_id, type(e).__name__, str(e)[:200], API, task_id))
 
@@ -231,6 +235,13 @@ def main() -> None:
     ap.add_argument("--timeout", type=int, default=600, help="seconds to wait before giving up")
     a = ap.parse_args()
 
+    if a.task_log:
+        # Check the log is writable before a paid submit: a failed write after it would
+        # abandon a task that still bills.
+        try:
+            open(os.path.expanduser(a.task_log), "a", encoding="utf-8").close()
+        except OSError as e:
+            sys.exit("Cannot write --task-log %s: %s. Nothing was submitted." % (a.task_log, e))
     key = api_key()
     body = build_body(a, lambda p: upload(p, key))
 

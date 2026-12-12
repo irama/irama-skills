@@ -69,4 +69,21 @@ def boom(p, k, b=None):
 msg, lines = run_finish(boom)
 assert lines[-1]["status"] == "error" and lines[-1]["cost"] is None and "t1" in msg
 assert lines[-1]["task_id"] == "t1"
+
+# A download failure after a completed task keeps the one billed `done` line.
+real_urlopen = g.urllib.request.urlopen
+def no_download(*a, **k):
+    raise g.urllib.error.URLError("download failed")
+g.urllib.request.urlopen = no_download
+msg, lines = run_finish(lambda p, k, b=None: {"status": "completed", "results": ["https://x/r.png"],
+                                              "usage": {"cost": {"usd": 0.04}}})
+g.urllib.request.urlopen = real_urlopen
+assert [l["event"] for l in lines] == ["done"] and lines[0]["cost"] == 0.04, lines
+
+# Upper-case schemes pass through; refs past the 14 cap are never uploaded.
+assert g.as_url("HTTPS://x/a.png", up) == "HTTPS://x/a.png"
+seen = []
+with tempfile.NamedTemporaryFile(suffix=".png") as f:
+    g.build_body(args(model="nb3", ref=[f.name] * 16), lambda p: seen.append(p) or "https://up/x")
+assert len(seen) == 14, len(seen)
 print("ok")
