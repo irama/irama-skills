@@ -14,6 +14,7 @@ stop it being discussed.
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -107,7 +108,19 @@ def main():
         return
     low = block.lower()
 
+    # Words in the current branch name describe the thread's own topic, so they
+    # cannot tell a handed-off task from this thread's other options. A handoff
+    # named after the topic ("topic-layers-HANDOFF") would otherwise match any
+    # option that names the topic.
+    try:
+        branch = subprocess.run(["git", "-C", root, "branch", "--show-current"],
+                                capture_output=True, text=True, timeout=5).stdout.lower()
+    except Exception:
+        branch = ""
+    topic = set(re.split(r"[^a-z0-9]+", branch))
+
     for path, tokens in handoffs:
+        tokens = (tokens - topic) or tokens
         hits = sorted(t for t in tokens if re.search(r"\b%s\b" % re.escape(t), low))
         # Most of the handoff's name must appear, never a single word of it.
         if len(hits) >= max(2, (len(tokens) + 1) // 2) or hits == sorted(tokens):
