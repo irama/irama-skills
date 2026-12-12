@@ -40,4 +40,33 @@ with tempfile.NamedTemporaryFile(suffix=".png") as f:
     assert b["image_urls"] == ["https://up/" + os.path.basename(f.name), "https://x/a.png"]
     assert b["mask_url"].startswith("https://up/")
 assert g.billed({"usage": {"cost": {"usd": 0.05}}}) == 0.05 and g.billed({}) is None
+
+# finish(): a `done` task-log line is written on empty results and on a post-submit error.
+import json
+import time as _t
+g.time.sleep = lambda s: None
+
+
+def run_finish(fake):
+    log = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False).name
+    g.call = fake
+    a = argparse.Namespace(timeout=60, task_log=log, out=log + ".png", all_results=False)
+    try:
+        g.finish(a, "k", "t1")
+    except SystemExit as e:
+        msg = str(e.code)
+    lines = [json.loads(l) for l in open(log)]
+    os.remove(log)
+    return msg, lines
+
+
+msg, lines = run_finish(lambda p, k, b=None: {"status": "completed", "results": [],
+                                              "usage": {"cost": {"usd": 0.01}}})
+assert lines[-1]["event"] == "done" and lines[-1]["results"] == 0 and lines[-1]["cost"] == 0.01
+
+def boom(p, k, b=None):
+    raise g.urllib.error.URLError("net down")
+msg, lines = run_finish(boom)
+assert lines[-1]["status"] == "error" and lines[-1]["cost"] is None and "t1" in msg
+assert lines[-1]["task_id"] == "t1"
 print("ok")

@@ -97,8 +97,13 @@ def upload(path: str, key: str) -> str:
                  "User-Agent": UA},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as res:
-        url = (json.loads(res.read()).get("data") or {}).get("file_url")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as res:
+            url = (json.loads(res.read()).get("data") or {}).get("file_url")
+    except urllib.error.HTTPError as e:
+        sys.exit("Upload of %s failed: %s %s" % (path, e.code, e.read()[:200].decode("utf-8", "replace")))
+    except (urllib.error.URLError, ValueError) as e:
+        sys.exit("Upload of %s failed: %s" % (path, str(e)[:200]))
     if not url:
         sys.exit("Upload of %s returned no file_url" % path)
     return url
@@ -159,6 +164,54 @@ def billed(st):
     return c if isinstance(c, (int, float)) else None
 
 
+def finish(a, key, task_id) -> None:
+    """Poll the task, download the results, and always leave a `done` task-log line."""
+    try:
+        deadline = time.time() + a.timeout
+        while time.time() < deadline:
+            time.sleep(3)
+            st = call("/tasks/" + task_id, key)
+            status = st.get("status")
+            if status in ("pending", "processing"):
+                continue
+            if status == "failed":
+                log_line(a.task_log, event="done", task_id=task_id, status=status,
+                         results=0, cost=billed(st))
+                sys.exit("Generation failed: " + json.dumps(st.get("error"))[:400])
+            urls = st.get("results") or []
+            log_line(a.task_log, event="done", task_id=task_id, status=status,
+                     results=len(urls), cost=billed(st))
+            if not urls:
+                sys.exit("Completed with no results: " + json.dumps(st)[:400])
+            out = os.path.expanduser(a.out)
+            stem, ext = os.path.splitext(out)
+            for k, u in enumerate(urls if a.all_results else urls[:1]):
+                dest = "%s-%d%s" % (stem, k, ext) if a.all_results else out
+                dl = urllib.request.Request(u, headers={"User-Agent": UA})
+                with urllib.request.urlopen(dl, timeout=120) as res, open(dest, "wb") as fh:
+                    fh.write(res.read())
+                print(dest)
+            # The result URL is public for a while: pass it back as --ref to hold a style.
+            print("url:", urls[0], file=sys.stderr)
+            for k in ("usage", "cost", "credits", "price"):
+                if k in st:
+                    print(k + ":", json.dumps(st[k]), file=sys.stderr)
+            for extra in urls[1:]:
+                print("url:" if a.all_results else "also:", extra, file=sys.stderr)
+            return
+        log_line(a.task_log, event="done", task_id=task_id, status="timeout", results=0,
+                 cost=None)
+        sys.exit("Timed out after %ds — task %s may still finish; poll %s/tasks/%s"
+                 % (a.timeout, task_id, API, task_id))
+    except SystemExit:
+        raise
+    except Exception as e:  # HTTPError/URLError/JSON/download failure after submit
+        log_line(a.task_log, event="done", task_id=task_id, status="error", results=0,
+                 cost=None)
+        sys.exit("Task %s failed after submit (%s: %s); it may still finish, poll %s/tasks/%s"
+                 % (task_id, type(e).__name__, str(e)[:200], API, task_id))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompt", required=True)
@@ -189,42 +242,7 @@ def main() -> None:
     log_line(a.task_log, event="submit", task_id=task_id, model=a.model,
              quality=body.get("quality"))
 
-    deadline = time.time() + a.timeout
-    while time.time() < deadline:
-        time.sleep(3)
-        st = call("/tasks/" + task_id, key)
-        status = st.get("status")
-        if status in ("pending", "processing"):
-            continue
-        if status == "failed":
-            log_line(a.task_log, event="done", task_id=task_id, status=status,
-                     results=0, cost=billed(st))
-            sys.exit("Generation failed: " + json.dumps(st.get("error"))[:400])
-        urls = st.get("results") or []
-        if not urls:
-            sys.exit("Completed with no results: " + json.dumps(st)[:400])
-        log_line(a.task_log, event="done", task_id=task_id, status=status,
-                 results=len(urls), cost=billed(st))
-        out = os.path.expanduser(a.out)
-        stem, ext = os.path.splitext(out)
-        for k, u in enumerate(urls if a.all_results else urls[:1]):
-            dest = "%s-%d%s" % (stem, k, ext) if a.all_results else out
-            dl = urllib.request.Request(u, headers={"User-Agent": UA})
-            with urllib.request.urlopen(dl, timeout=120) as res, open(dest, "wb") as fh:
-                fh.write(res.read())
-            print(dest)
-        # The result URL is public for a while: pass it back as --ref to hold a style.
-        print("url:", urls[0], file=sys.stderr)
-        for k in ("usage", "cost", "credits", "price"):
-            if k in st:
-                print(k + ":", json.dumps(st[k]), file=sys.stderr)
-        for extra in urls[1:]:
-            print("url:" if a.all_results else "also:", extra, file=sys.stderr)
-        return
-    log_line(a.task_log, event="done", task_id=task_id, status="timeout", results=0,
-             cost=None)
-    sys.exit("Timed out after %ds — task %s may still finish; poll %s/tasks/%s"
-             % (a.timeout, task_id, API, task_id))
+    finish(a, key, task_id)
 
 
 if __name__ == "__main__":
