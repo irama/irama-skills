@@ -1,6 +1,6 @@
 ---
 name: gen-image
-description: Generate images with GPT Image 2.5 (the default) or another hosted model — Nano Banana 2, Seedream, Qwen Image Edit Plus, Midjourney v7, Z-Image Turbo — and save them straight into the current project. Use when an artefact needs a generated image (slide, hero, illustration, thumbnail, texture, mockup background), when the user says "generate an image", "gen image", "nano banana", "make me a picture/illustration", or invokes /gen-image. Also handles image-to-image via reference URLs.
+description: Generate images with GPT Image 2.5 (the default) or another hosted model — Nano Banana 2, Nano Banana 3, Seedream, Qwen Image Edit Plus, Midjourney v7, Z-Image Turbo — and save them straight into the current project. Use when an artefact needs a generated image (slide, hero, illustration, thumbnail, texture, mockup background), when the user says "generate an image", "gen image", "nano banana", "make me a picture/illustration", or invokes /gen-image. Also handles image-to-image via reference URLs.
 ---
 
 # gen-image — hosted image generation
@@ -31,6 +31,7 @@ Prints the written path on success. Generation runs 20 s – 5 min; the script p
 | `gpt25max` | GPT Image 2.5 Sunburst (`gpt-image-2.5-sunburst`) | The precise 2.5 variant. Slower for the same prompt, so keep it for work where control matters. |
 | `gpt2` | GPT Image 2 (`gpt-image-2`) | The previous default. |
 | `nb2` | Nano Banana 2 (`gemini-3.1-flash-image-preview`) | Up to 14 reference images, so it is still the pick for image-to-image and for holding a style across a set. No seed. |
+| `nb3` | Nano Banana 3 (`gemini-nano-banana-3`) | Takes `--quality 1K\|2K\|4K` (default `2K`), `--background transparent` and `--mask`. Measured 12 Dec 2026: US$0.049 for one 2K image, US$0.202 for a 4-image layer split at 2K (billed per output image, about US$0.05 each). A prompt that asks to split an image into layers returns several images: use `--all-results`. |
 | `seedream` | Seedream 5.0 Lite | Up to 14 refs. Painterly, good at atmosphere. |
 | `qwen` | Qwen Image Edit Plus | Up to 3 refs, supports seed + negative prompt. Best for *editing* a supplied image. |
 | `mj` | Midjourney v7 | Most stylised. References go inline in the prompt; the script handles that. |
@@ -39,12 +40,30 @@ Prints the written path on success. Generation runs 20 s – 5 min; the script p
 ## Options
 
 - `--size` — aspect ratio string, e.g. `16:9` (slides), `1:1`, `4:5`, `9:16`. Not pixels.
-- `--ref <url>` — reference image, repeatable. Must be a **public URL** the provider can fetch;
-  a local path will not work. For image-to-image on local files, upload the file first.
-- `--quality` — `low`, `medium`, `high`, `xhigh` or `max`. GPT Image 2.5 only, and it defaults
-  to `high` there. The other engines reject the field, so the script refuses it.
+- `--ref <url or local path>` — reference image, repeatable. A local path is uploaded first
+  (see Local files); a URL must be public.
+- `--quality` — gpt25 models: `low`, `medium`, `high`, `xhigh` or `max` (default `high`).
+  `nb3`: `1K`, `2K` or `4K` (default `2K`). Other engines reject the field, so the script
+  refuses it.
+- `--background auto|transparent|opaque` — `nb3` only. `transparent` returns a PNG with alpha.
+- `--mask <url or local path>` — `nb3` only. Needs `--ref` (the image to edit). White areas are
+  edited, black stay. Same size as the image, black and white PNG.
+- `--all-results` — save every image a call returns as `<out-stem>-<k>.png`, in returned order
+  (default saves the first and prints the rest as `also:`). The script assigns no meaning to the order.
+- `--task-log <file>` — append a JSON line at submission (`task_id`, `model`, `quality`, `time`)
+  and one at completion or timeout (`status`, `results`, billed `cost` in US dollars from
+  `usage.cost.usd`, or null). A timed-out task can still finish and bill, so poll
+  `GET /v1/tasks/<id>` later. Use it to keep a running spend total.
 - `--timeout <seconds>` — default 600. A 2.5 generation usually lands in 15–70 s, and the API
   quotes up to 330 s.
+
+## Local files
+
+The host's file service takes a local file as base64: `POST https://files-api.evolink.ai/api/v1/files/upload/base64`
+with the same bearer key and a JSON body `{"base64_data": ..., "file_name": ...}`. The response's
+`data.file_url` is a public URL that expires after 72 hours; the script passes it as the
+reference or mask URL. A multipart route (`/api/v1/files/upload/stream`) also exists; the
+script does not use it. Uploads count against the account's file quota.
 
 ## Auth
 
