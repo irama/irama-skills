@@ -261,6 +261,21 @@ def main():
     pt, approved_sha = w.calls["prompts"][0], w.push["commits"][0]["sha"]
     check("P1 prompt: exact tip, approved SHAs, refuse and pushed markers", git(w.a, "rev-parse", "main") in pt and approved_sha in pt
           and "CLEANUP-RESULT: refused" in pt and "CLEANUP-RESULT: pushed" in pt and "rev-list origin/main..main" in pt, pt)
+    check("P1b both headless prompts forbid Agent X", "Post no Agent X" in pt and "Post no Agent X" in SH.merge_prompt("b"))
+    w = World(tmp, "release")
+    order = []
+    t = w.tools()
+    inner_push = t["push"]
+    t["release"] = lambda name: order.append(("release", name)) or []
+    t["push"] = lambda main, prompt=None: (order.append(("push", None)), inner_push(main, prompt))[1]
+    w.apply({w.push["key"]: MB.PUSH_NOW, w.mrow["key"]: "none"}, t)
+    check("P1c the cleanup thread's own claims in the repo are handed over before the headless push",
+          order[:2] == [("release", Path(w.a).name), ("push", None)], order)
+    check("P1e the handover covers every held claim state", {"blocked", "waiting-on-user", "waiting-on-machine", "in-progress"} <= set(SH.OWNED))
+    os.environ["CLAUDE_CODE_SESSION_ID"] = "parent-id"
+    rc, out = SH.sh([sys.executable, "-c", "import os; print(os.environ.get('CLAUDE_CODE_SESSION_ID'))"], tmp, timeout=30)
+    del os.environ["CLAUDE_CODE_SESSION_ID"]
+    check("P1d the headless session does not inherit the cleanup thread's session id", out.strip() == "None", out)
 
     # i) another thread lands F between the check and the session, and the session pushes it
     w = World(tmp, "alarm")
