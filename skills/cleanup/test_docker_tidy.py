@@ -124,11 +124,13 @@ def main():
                                {"Name": "app-local_redis", "Size": "1MB", "Links": 0},
                                {"Name": "app-local_tmp", "Size": "1MB", "Links": 0},
                                {"Name": "app-local_empty", "Size": "0B", "Links": 0},
-                               {"Name": "half", "Size": "1MB", "Links": 0}],
+                               {"Name": "half", "Size": "1MB", "Links": 0},
+                               {"Name": "app-local_db-empty", "Size": "0B", "Links": 0}],
                unreadable=["blind"], ls_failed=["half"],
                inspect={"app-local_db-data": {"CreatedAt": "2026-10-01T00:00:00Z", "Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "db-data"}},
                         "gone-stack_cache": {"Labels": {"com.docker.compose.project": "gone-stack"}},
                         "app-local_empty": {"Labels": {"com.docker.compose.project": "app-local"}},
+                        "app-local_db-empty": {"Labels": {"com.docker.compose.project": "app-local"}},
                         "app-local_cache": {"Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "cache"}}},
                contents={"app-local_db-data": ["PG_VERSION", "base", "global"], anon: ["a", "b", "c", "d", "e", "f", "g"],
                          "app-local_cache": ["PG_VERSION", "base"], "app-local_redis": ["appendonlydir"], "app-local_tmp": ["x.bin"]})
@@ -150,6 +152,7 @@ def main():
     check("a live repo's non-empty volume with no known marker is kept", got["app-local_tmp"]["recommendation"] == "keep", got["app-local_tmp"])
     check("a listing with no end marker counts as unread, so it is kept", got["half"]["recommendation"] == "keep"
           and got["half"]["holds"] == "contents not read", got["half"])
+    check("an empty data-named volume may go too", got["app-local_db-empty"]["recommendation"] == "remove", got["app-local_db-empty"])
     check("a live repo's empty volume may go", got["app-local_empty"]["recommendation"] == "remove", got["app-local_empty"])
     (fake / "state.json").write_text(json.dumps(state))
 

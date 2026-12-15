@@ -134,7 +134,7 @@ def describe(name, tools, repos):
     elif is_db:
         rec, why = "keep", (f"It holds a database{f' of the {project} stack' if project else ''}. Removing it loses that data for good; "
                             "remove it only if you know the data lives somewhere else.")
-    elif project and repo and DATA_HINT.search(labels.get("com.docker.compose.volume") or name):
+    elif project and repo and items and DATA_HINT.search(labels.get("com.docker.compose.volume") or name):
         rec, why = "keep", f"It is the local data of the {project} stack, and that stack's repo ({repo}) is still on this machine. Removing it loses that local data for good."
     elif project and repo and items:
         # ponytail: database markers are a list and always miss some engines, so a live repo's non-empty volume is never pre-ticked
