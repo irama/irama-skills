@@ -47,8 +47,9 @@ Prints the written path on success. Generation runs 20 s – 5 min; the script p
   refuses it.
 - `--background auto|transparent|opaque` — `nb3` only. `transparent` returns a PNG with alpha.
 - `--mask <url or local path>` — `nb3` only. Needs `--ref` (the image to edit). White areas are
-  edited, black stay. Same size as the image, black and white PNG. **Unverified:** no probe has
-  exercised it yet, and the `mask_url` field name is a guess, so expect to adjust it.
+  edited, black stay. Same size as the image, black and white PNG. Confirmed in use on
+  14 December 2026: six mask edits at 1920x1080 completed with the `mask_url` field. Images above
+  1920x1080 fail with "Image dimensions out of range", so send the image and mask at 1920x1080.
 - `--all-results` — save every image a call returns as `<out-stem>-<k>.png`, in returned order
   (default saves the first and prints the rest as `also:`). The script assigns no meaning to the order.
 - `--task-log <file>` — append a JSON line at submission (`task_id`, `model`, `quality`, `time`)
