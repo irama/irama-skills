@@ -50,7 +50,10 @@ def parse_marker(text):
 def sh(cmd, cwd, timeout=RUN_TIMEOUT):
     """Run cmd in its own process group; on timeout kill the whole group. Returns (rc, tail of output)."""
     try:
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        # The headless session must get its own conductor identity, never this cleanup thread's (an inherited id made
+        # its /push see the cleanup thread's claim as its own, or refuse on it).
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")}
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
     except OSError as e:
         return 127, str(e)
     try:
@@ -65,18 +68,41 @@ def sh(cmd, cwd, timeout=RUN_TIMEOUT):
         return 124, f"{TIMED_OUT}. " + (out or "")[-1500:]
 
 
+HEADLESS = ("This session is headless: nobody can see or answer it. Post no Agent X bubble, ask or done note "
+            "(no xagent-ask, no brief-deliver) and write no closing note; report only through the CLEANUP-RESULT line.")
+REG = Path(HERE).parent / "threads" / "assets" / "register.py"
+
+
+def release_own_claims(repo_name):
+    """Hand over every open claim this cleanup thread holds in the repo, so the headless /push or /merge can take it."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")
+    if not sid:  # ponytail: no session id, no release; the headless run then reports a refusal as before
+        return []
+    try:
+        r = subprocess.run([sys.executable, str(REG), "list", "--json"], capture_output=True, text=True, timeout=30)
+        threads = json.loads(r.stdout).get("threads", [])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    keys = [c["key"] for t in threads if t.get("session") == sid for c in t.get("claims", [])
+            if c["key"].split(":")[0] == repo_name and c.get("state") in ("claimed", "in-progress")]
+    for k in keys:
+        subprocess.run([sys.executable, str(REG), "sign-off", k, "--status", "handed-off", "--note", "handed to a headless cleanup ship run"],
+                       capture_output=True, text=True, timeout=30)
+    return keys
+
+
 def push_prompt(default, tip, shas):
     return (f"/push\n\nThis run is a /cleanup shipping step. The owner approved pushing exactly these {len(shas)} commit(s) of {default}: "
             f"{' '.join(shas)}. The expected tip of local {default} is {tip}.\n"
             f"First run `git fetch origin {default}` and `git rev-list origin/{default}..{default}`. If that list differs in any way from the approved commits "
             f"(extra, missing or a different tip), push nothing, stop, and print as the last line `CLEANUP-RESULT: refused <reason>`. "
             f"Otherwise run /push's steps. If you finish with the push done, print as the last line `CLEANUP-RESULT: pushed <sha>`. "
-            f"If anything stops or asks you, print `CLEANUP-RESULT: refused <reason>`. Never ask a question.")
+            f"If anything stops or asks you, print `CLEANUP-RESULT: refused <reason>`. Never ask a question. {HEADLESS}")
 
 
 def merge_prompt(branch):
     return (f"/merge\n\nThis run is a /cleanup shipping step for branch {branch} only. If /merge would stop, ask a question or report a finding, "
-            f"do not work around it: print as the last line `CLEANUP-RESULT: refused <reason>`. If the merge lands, print `CLEANUP-RESULT: merged <sha>`. Never ask a question.")
+            f"do not work around it: print as the last line `CLEANUP-RESULT: refused <reason>`. If the merge lands, print `CLEANUP-RESULT: merged <sha>`. Never ask a question. {HEADLESS}")
 
 
 def real_tools():
@@ -84,7 +110,7 @@ def real_tools():
     base = ["claude", "-p", "--permission-mode", "bypassPermissions"]  # nobody can answer a prompt; the prompt text and the post-run remote check bound the run
     return {"push": lambda main, prompt: sh([*base, prompt], main),
             "merge": lambda wt, branch: sh([*base, merge_prompt(branch)], wt),
-            "sleep": time.sleep, "now": time.time}
+            "release": release_own_claims, "sleep": time.sleep, "now": time.time}
 
 
 # ── ranges ───────────────────────────────────────────────────────────────────
@@ -185,6 +211,7 @@ def push_range(repo, approved, tools, ask_fn, named_tips=None, label="push", bas
         return {"status": "asked", "text": f"Nothing was pushed: {len(extra)} commit(s) not in the approved range ({range_text(main, extra)}). An Agent X ask went out.", "pushed": []}
     tip = D.git(main, "rev-parse", default)[1].strip()
     before = D.git(main, "rev-parse", f"origin/{default}")[1].strip()
+    tools.get("release", lambda n: [])(name)
     rc, out = tools["push"](main, push_prompt(default, tip, now))
     verb, rest = parse_marker(out)
     D.git(main, "fetch", "--no-tags", "-q", "origin", default, timeout=FETCH_TIMEOUT)
@@ -216,6 +243,7 @@ def merge_branch(repo, w, tools):
         return {"status": "skipped", "text": f"Skipped: {why}. Nothing was merged.", "landed": []}
     default, branch = repo["default_branch"], w["branch"]
     before = D.git(main, "rev-parse", default)[1].strip()
+    tools.get("release", lambda n: [])(Path(repo["path"]).name)
     rc, out = tools["merge"](w["path"], branch)
     after = D.git(main, "rev-parse", default)[1].strip()
     verb, rest = parse_marker(out)

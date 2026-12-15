@@ -34,7 +34,16 @@ PUSH_NOW, PUSH_LATER, HOLD = "Push now", "Push when the running work lands", "Ho
 RESUME, MERGE, PARK, DELETE = "Resume from its handoff", "Merge and push", "Park for 30 days", "Delete"
 REMOVE_VOL, KEEP_VOL = "Remove this volume", "Keep it"
 HELD_STATES = {"waiting-on-user", "blocked"}
-LABELS = ["For you", "What the change does", "How far it got", "Why it stopped", "Recommended"]
+LABELS = ["Mission", "Status", "Why it stopped", "Recommended"]
+OLD_LABELS = ["For you", "What the change does", "How far it got"]  # answers written before the v2 format still read
+# The owner's fixed Status keywords (11 Dec 2026). A subagent's Status line must start with one of these exact strings.
+STATUSES = ["Finished -> Pushed", "Finished -> Merged", "Finished -> Committed",
+            "Partial -> Pushed", "Partial -> Merged", "Partial -> Committed",
+            "Abandoned changes", "No work started"]
+# One question for every finished worktree, and one for every clear volume removal. Keys are fixed: the brief-id is per run.
+BULK_KEY, BULK_DELETE = "bulk-finished", "Delete all of them"
+VOL_BULK_KEY, VOL_BULK_REMOVE = "bulk-volumes", "Remove all of them"
+BULK_OPTIONS = {BULK_KEY: BULK_DELETE, VOL_BULK_KEY: VOL_BULK_REMOVE}
 
 
 def git(cwd, *args):
@@ -335,13 +344,18 @@ def abandoned_row(repo, w, home, register_sessions):
 
 PROMPT = """You write one row of a cleanup brief: a git worktree that looks abandoned.
 The owner reads it cold, on a phone, with no memory of the work. Plain words, Australian spelling,
-no em dash, one idea per sentence.
+no em dash, one idea per sentence. No commit SHAs or file paths unless the owner must act on one.
 
-Write at most 12 lines to {answer} with exactly these five labels, each starting a line:
-For you: what the work was trying to achieve for the owner.
-What the change does: what the diff below changes, readable by someone who never saw it.
-How far it got: commits, finished or not, tests if the evidence shows them.
-Why it stopped: waiting on the owner's decision, the thread died or closed, or other; name the evidence.
+Write at most 8 lines to {answer} with exactly these four labels, each starting a line:
+Mission: what the thread was for, in one plain sentence. Add what the change does only when the mission alone
+  does not say it. Never repeat yourself.
+Status: start with exactly one of these keywords, copied character for character:
+  {statuses}.
+  "Finished" means the work was done; "Partial" means it stopped part-way. The word after -> is how far the
+  commits went: Pushed (on the remote's default branch), Merged (on the local default branch only), Committed
+  (on its own branch only). "Abandoned changes": edits never committed. "No work started": no changes at all.
+  Then, only if it adds something, " - " and one short clause, for example: Finished -> Merged - The tour is live in production.
+Why it stopped: one short sentence: waiting on the owner's decision, the thread died or closed, or other.
 Recommended: exactly one of: {options}.
   Rules: {resume_rule} "{merge}" only when the work is complete and the evidence shows its tests pass.
   {delete_rule} Otherwise "{park}".
@@ -368,7 +382,7 @@ Changed files not committed: {dirty_count}; untracked: {untracked}. {dirty}
 ## Diff against its merge base ({lines} lines{trunc})
 {diff}
 
-Return the same lines you wrote, nothing else: 12 lines at most.
+Return the same lines you wrote, nothing else: 8 lines at most.
 If anything contradicts the assumptions above, stop and return what you saw verbatim rather than working around it.
 """
 
@@ -388,7 +402,7 @@ def write_prompt(row, run_dir):
         dp.write_text((df["stat"] + "\n\n" if df["stat"] else "") + df["text"] + "\n")
         diff_ref = f"In {dp}. Read all of it, in ranges of 150 lines if one read is refused for size."
     text = PROMPT.format(
-        answer=answer, options=", ".join(f'"{o}"' for o in row["options"]), merge=MERGE, park=PARK,
+        answer=answer, statuses=", ".join(f'"{k}"' for k in STATUSES), options=", ".join(f'"{o}"' for o in row["options"]), merge=MERGE, park=PARK,
         resume_rule=f'"{RESUME}" when a handoff exists.' if RESUME in row["options"] else "",
         delete_rule=((f'"{DELETE}" is allowed: the branch never moved, so no commit would be lost. Pick it when the session '
                       f'shows the work finished or abandoned with nothing left to keep.' if row.get("never_moved") else
@@ -444,8 +458,12 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
                 rows["abandoned"].append(row)
         if r.get("push"):
             rows["push"].append(push_row(r, self_cwd))
-    rows["volumes"] = [{"key": f"vol-{slug(v['name'])}", "name": v["name"], "size": v["size"], "options": [REMOVE_VOL, KEEP_VOL],
-                        "recommendation": KEEP_VOL} for v in rows["docker"].get("volumes", [])]
+    rows["volumes"] = []
+    for v in rows["docker"].get("volumes", []):
+        rec = REMOVE_VOL if v.get("recommendation") == "remove" else KEEP_VOL  # no inspection: Keep, as before
+        rows["volumes"].append({"key": f"vol-{slug(v['name'])}", "name": v["name"], "size": v["size"], "holds": v.get("holds"),
+                                "why": v.get("why"), "options": [REMOVE_VOL, KEEP_VOL], "recommendation": rec,
+                                **({"bulk": VOL_BULK_KEY} if rec == REMOVE_VOL else {})})
     return rows
 
 
@@ -468,7 +486,7 @@ def read_answer(row):
         text = ""
     got, cur = {}, None
     for line in text.splitlines():
-        m = re.match(r"\s*\**(%s)\**\s*:\s*\**\s*(.*)" % "|".join(map(re.escape, LABELS)), line)
+        m = re.match(r"\s*\**(%s)\**\s*:\s*\**\s*(.*)" % "|".join(map(re.escape, LABELS + OLD_LABELS)), line)
         if m:
             cur = m.group(1)
             got[cur] = m.group(2).strip()
@@ -482,7 +500,43 @@ def read_answer(row):
         rec = None
     if closing_decides(row) and rec in (None, PARK, RESUME):  # the owner's rule: a closing note overrides Park or Resume
         rec = DELETE
+    if not got.get("Mission") and got.get("For you"):  # an answer in the old five-label format
+        got["Mission"] = got["For you"]
     return got, rec or default_recommendation(row)
+
+
+def dirty_of(row):
+    return (row.get("dirty_count") or 0) + (row.get("untracked_count") or 0)
+
+
+def facts_status(row):
+    """The Status keyword from git facts alone, for a row with no valid subagent Status line."""
+    if not row["commits"]:
+        return "Abandoned changes" if dirty_of(row) else "No work started"
+    if ahead(row) == 0 and not dirty_of(row):
+        return "Finished -> Pushed"  # every commit is already on the remote default branch
+    return "Partial -> Committed"
+
+
+def status_of(row, got):
+    """(keyword, clause). The keyword must be one of STATUSES; anything else falls back to the facts."""
+    s = re.sub(r"\s*(\u2192|=>|-+>)\s*", " -> ", (got.get("Status") or "").replace("*", "")).strip()
+    for k in STATUSES:
+        if s.lower().startswith(k.lower()):
+            return k, s[len(k):].lstrip(" -:,.\u2013\u2014").rstrip()
+    return facts_status(row), ""
+
+
+def is_finished(row, rec, kw):
+    """Joins the bulk Delete question: Delete is recommended and safe, nothing uncommitted is lost, and the
+    Status keyword says the work finished or never started. Everything else is an edge case with its own question."""
+    return (rec == DELETE and row["delete_safe"] and not dirty_of(row)
+            and (kw.startswith("Finished") or kw == "No work started"))
+
+
+def mission_of(got):
+    m = (got.get("Mission") or "").strip()
+    return m if m and not m.lower().startswith("unknown") else "Not found: no session, handoff or closing note names it."
 
 
 def choices(key, opts, rec, why=None):
@@ -535,7 +589,7 @@ def ahead(row):
 
 def road_costs(row):
     """Each road's cost, benefit and likelihood, in numbers, for its own tick-box label."""
-    n, tip = ahead(row), sha7(row.get("tip"))
+    n = ahead(row)
     dirty = (row["dirty_count"] or 0) + (row["untracked_count"] or 0)
     files = plural(dirty, "uncommitted or untracked file")
     why = {}
@@ -543,7 +597,7 @@ def road_costs(row):
         hp, _ = RS.pick_handoff(row)
         cmd = f"it will ask you which of {len(row['handoffs'])} handoffs to use" if hp is None and len(row["handoffs"]) > 1 else \
             "the exact command that will run is " + (RS.handoff_command(hp) if hp else "none (no handoff file found)")
-        why[RESUME] = (f"costs 1 new thread, started from {plural(len(row['handoffs']), 'handoff')} at tip {tip}; {cmd}. "
+        why[RESUME] = (f"costs 1 new thread, started from {plural(len(row['handoffs']), 'handoff')}; {cmd}. "
                        "Buys the work going on where it stopped. Likely to help only if the handoff still matches the tip")
     if MERGE in row["options"]:
         why[MERGE] = (f"ships {plural(n, 'commit')} to the remote after the merge gates and review. "
@@ -624,17 +678,56 @@ def results_call(results):
     return "Cleanup " + ", ".join(parts) + (f", and could not finish {bad}" if bad else "") + ("" if any(n(x) for x in ("pushed", "merged", "merged and pushed")) else "; nothing was pushed or merged") + "."
 
 
+def vol_label(v):
+    """A 64-hex anonymous volume name is noise to the owner: show its first 12 characters."""
+    n = v["name"]
+    return f"anonymous volume {n[:12]}" if re.fullmatch(r"[0-9a-f]{64}", n) else n
+
+
+def status_md(kw, clause):
+    return f"**{kw}**" + (f" - {plain(clause)}" if clause else "")
+
+
+def bulk_md(fin, results):
+    """Q1: every finished worktree, one line each, one tick for all of them."""
+    lines = "".join(f"- {plain(a['repo'])} / {plain(a['name'])} - Status **{kw}**: Mission: {plain(mission_of(got))}"
+                    + (f" {plain(clause)}" if clause else "")
+                    + (f" **What ran:** {plain(results[a['key']]['text'])}" if results and a["key"] in results else "") + "\n"
+                    for a, got, (kw, clause) in fin)
+    if results:
+        ran = [results[a["key"]] for a, _, _ in fin if a["key"] in results]
+        label = BULK_DELETE if any(r.get("status") == "deleted" for r in ran) else "Left alone"
+        head = f"## Your Q1 answer: {label} :: {plural(len(fin), 'worktree')}\n"
+    else:
+        head = f"## Q1 Delete these finished worktrees? :: {plural(len(fin), 'worktree')}\n"
+    body = ("Each one is finished or never started, its commits (if any) are safe, and it has no uncommitted file. "
+            "Orca will not let these threads remove their own worktrees, so they wait here. Untick to keep them all for next cleanup.\n\n" + lines)
+    tick = "" if results else "\n" + choices(BULK_KEY, [BULK_DELETE], BULK_DELETE, {BULK_DELETE: (
+        f"removes {plural(len(fin), 'folder')} and their branches. Each tip is tagged first and secret files are moved aside, "
+        "so nothing is lost for good")})
+    return head + body + tick
+
+
 def render(rows, read_only=False, results=None, consumed=None):
     """results (key -> outcome) makes this round two: answered rows become `Your Qn answer`."""
     run, pr, ab, pu = rows["running"], rows["pruned"], rows["abandoned"], rows["push"]
     answers = [read_answer(a) for a in ab]
-    for a, (_, rec) in zip(ab, answers):
+    status = []
+    for a, (got, rec) in zip(ab, answers):
         a["recommendation"] = rec
+        status.append(status_of(a, got))
+        a.pop("bulk", None)  # apply.py reads membership from rows.json, so it is set here, where it is shown
+        if is_finished(a, rec, status[-1][0]):
+            a["bulk"] = BULK_KEY
+    fin = [(a, got, st) for a, (got, _), st in zip(ab, answers, status) if a.get("bulk")]
+    edge = [(a, got, rec, st) for a, (got, rec), st in zip(ab, answers, status) if not a.get("bulk")]
     n_commits = sum(len(p["commits"]) for p in pu)
     tally = {o: sum(p["recommendation"] == o for p in pu) for o in (PUSH_NOW, PUSH_LATER, HOLD)}
     roads = {o: sum(a["recommendation"] == o for a in ab) for o in (RESUME, MERGE, PARK, DELETE)}
     road_txt = ", ".join(f"{n} {o.split(' ')[0].lower()}" for o, n in roads.items() if n) or "none"
-    decisions = len(pu) + len(ab)
+    vols = rows.get("volumes", [])
+    vbulk = [v for v in vols if v.get("bulk")]
+    decisions = len(pu) + len(edge) + bool(fin) + bool(vbulk) + len(vols) - len(vbulk)
     would = read_only and not rows.get("pruned_done")  # an auto-prune ran: the Pruned group reports real removals
     verb = "would prune" if would else "pruned"
     finished = sum(not p["landing"] for p in pr)
@@ -645,7 +738,8 @@ def render(rows, read_only=False, results=None, consumed=None):
     call = (f"Sending this back untouched approves {plural(decisions, 'decision')}: push {plural(tally[PUSH_NOW], 'repo')} now "
             f"({plural(pushed[PUSH_NOW], 'commit')} to the remote), push {tally[PUSH_LATER]} after their running work lands "
             f"({plural(pushed[PUSH_LATER], 'commit')}), hold {tally[HOLD]}, and {road_txt} for the "
-            f"{plural(len(ab), 'abandoned worktree')}" + (f" (the merges ship {plural(merged, 'commit')})" if roads[MERGE] else "") + ".")
+            f"{plural(len(ab), 'abandoned worktree')}" + (f" (the merges ship {plural(merged, 'commit')})" if roads[MERGE] else "")
+            + (f", {len(fin)} of the deletes in one question" if fin else "") + ".")
     if results:
         call = results_call(results)
     md = [f"""---
@@ -669,14 +763,17 @@ What {'would cleanup prune' if would else 'did cleanup prune'} on its own?
 What is ready to push?
 : {plural(len(pu), 'repo')} hold {plural(n_commits, 'unpushed commit')} on local main, one question per repo, because a push ships the whole of main.
 
+Which worktrees are finished?
+: {plural(len(fin), 'worktree')} whose work is done or never started, in one question: delete them all.
+
 What looks abandoned?
-: {plural(len(ab), 'worktree')}, one question each: recommended {road_txt}.
+: {plural(len(edge), 'edge case')}, one question each: {plural(len(edge), 'worktree')} that need a real decision.
 
 {call}{' This run is read-only, so nothing is acted on.' if read_only else ''}{'' if results else ' One box per row.'}
 
 ## Contents
 
-# Running
+{('# Finished' + chr(10) + chr(10) + 'Nothing here needs thought: one tick deletes them all.' + chr(10) + chr(10) + bulk_md(fin, results) + chr(10)) if fin else ''}# Running
 
 Nothing here needs you. Each row comes from the conductor's claim, or the reason cleanup saw it as live.
 
@@ -713,14 +810,14 @@ Cleanup {verb} these without asking, because each one passed the prune guards an
 
 **A push ships everything on local main, not one thread's work.** So this part has one question per repo, listing every commit the push carries.
 """)
-    q = 1
+    q = 2 if fin else 1
     for p in pu:
         n = len(p["commits"])
         md.append(answered(results, p["key"], q, f"Push {plain(p['repo'])} now?", plural(n, 'commit')))
         md.append(f"**What ships:** {plural(n, 'commit')} on local {plain(p['default_branch'])}, oldest first. "
                   "Each box below says what it costs, what it buys and how likely that is.\n")
-        md.append("| Commit | Date | Subject | From |\n| --- | --- | --- | --- |\n" +
-                  "".join(f"| {c['sha'][:7]} | {c['date']} | {cell(c['subject'])} | {cell(c['from'])} |\n" for c in p["commits"]))
+        md.append("| Date | Subject | From |\n| --- | --- | --- |\n" +
+                  "".join(f"| {c['date']} | {cell(c['subject'])} | {cell(c['from'])} |\n" for c in p["commits"]))
         if p["held"]:
             md.append("**Already waiting:** " + "; ".join(
                 f"thread {plain(h['thread'])} holds {plain(h['key'])} at {plain(h['state'])}" + (f": {plain(h['note'])}" if h["note"] else "") for h in p["held"]) +
@@ -733,34 +830,49 @@ Cleanup {verb} these without asking, because each one passed the prune guards an
     md.append(f"""
 # Looks abandoned
 
-Each row says what the work was for, what the change does, how far it got and why it stopped, with the diff below it. Pick one road per row. Delete is never recommended where it loses a commit nobody has read.
+Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a handoff. Pick one road per row. Delete is never recommended where it loses a commit nobody has read.
 """)
-    for a, (got, rec) in zip(ab, answers):
+    for a, got, rec, (kw, clause) in edge:
         md.append(answered(results, a["key"], q, f"{plain(a['repo'])} / {plain(a['name'])}: what happens to it?", plain(a['branch'] or 'detached')))
-        fallback = {"For you": "Not summarised in this run; read the diff and log below.",
-                    "What the change does": (f"See the diff below ({plural(a['diff']['lines'], 'line')})." if a["diff"]["lines"]
-                                             else "Nothing: the worktree has no commits or edits against its base."),
-                    "How far it got": f"{plural(a['commits'], 'commit')} of its own, {plural((a['dirty_count'] or 0) + (a['untracked_count'] or 0), 'uncommitted file')}.",
-                    "Why it stopped": f"Unknown. Cleanup saw: {plain(a['reason'])}."}
-        for lab in LABELS[:4]:
-            md.append(f"**{lab}:** {plain(got.get(lab) or fallback[lab])}\n")
-        md.append(diff_block(a))
+        md.append(f"**Thread mission:** {plain(mission_of(got))}\n")
+        md.append(f"**Status:** {status_md(kw, clause)}\n")
+        md.append(f"**Why it stopped:** {plain(got.get('Why it stopped') or 'Unknown. Cleanup saw: ' + a['reason'] + '.')}\n")
+        if MERGE in a["options"] or dirty_of(a):  # the diff belongs only on a row where the owner judges code
+            md.append(diff_block(a))
         md.append(outcome_md(results[a["key"]]) if results else choices(a["key"], a["options"], rec, road_costs(a)))
         q += 1
-    if not ab:
-        md.append("\nNothing looks abandoned.\n")
+    if not edge:
+        md.append("\nNo edge cases this week.\n")
 
-    vols = rows.get("volumes", [])
     dk = rows.get("docker") or {"lines": [], "volumes": []}
     md.append("\n# Docker\n\nDocker is tidied on its own each week. Cleanup never removes a volume unless you tick it.\n")
     md.append(f"\n## Docker tidy-up :: {plural(len(vols), 'unused volume')}\n")
     md.append("\n".join("- " + plain(x) for x in dk["lines"]) + "\n")
+    if vbulk:
+        if results:
+            ran = [results[v["key"]] for v in vbulk if v["key"] in results]
+            label = VOL_BULK_REMOVE if any(r.get("status") == "volume removed" for r in ran) else "Kept"
+            md.append(f"## Your Q{q} answer: {label} :: {plural(len(vbulk), 'volume')}\n")
+        else:
+            md.append(f"## Q{q} Remove these unused Docker volumes? :: {plural(len(vbulk), 'volume')}\n")
+        md.append("Cleanup looked inside each one. Every volume here is safe to remove for the reason on its line.\n\n" + "".join(
+            f"- {plain(vol_label(v))} ({plain(v['size'])}): holds {plain(v.get('holds') or 'contents not read')}. {plain(v.get('why') or '')}"
+            + (f" **What ran:** {plain(results[v['key']]['text'])}" if results and v["key"] in results else "") + "\n" for v in vbulk))
+        if not results:
+            md.append("\n" + choices(VOL_BULK_KEY, [VOL_BULK_REMOVE], VOL_BULK_REMOVE, {VOL_BULK_REMOVE: (
+                f"frees {plural(len(vbulk), 'volume')}. The data in them is gone for good. Certain: no container uses them now")}))
+        q += 1
     for v in vols:
-        md.append(answered(results, v["key"], q, f"Remove the unused Docker volume {plain(v['name'])}?", plain(v["size"])))
+        if v.get("bulk"):
+            continue
+        md.append(answered(results, v["key"], q, f"Remove the unused Docker volume {plain(vol_label(v))}?", plain(v["size"])))
+        md.append(f"**What it holds:** {plain(v.get('holds') or 'contents not read')}.\n")
+        if v.get("why"):
+            md.append(f"**Why {'keep' if v['recommendation'] == KEEP_VOL else 'remove'} it:** {plain(v['why'])}\n")
         md.append(outcome_md(results[v["key"]]) if results else choices(
             v["key"], v["options"], v["recommendation"],
             {REMOVE_VOL: f"frees {plain(v['size'])} and the data in it is gone for good. Certain: no container uses it now",
-             KEEP_VOL: "costs the disk space it holds. Buys time to check what is in it"}))
+             KEEP_VOL: "costs the disk space it holds. Nothing is lost"}))
         q += 1
     md.append("""
 # Words used here

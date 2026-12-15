@@ -74,7 +74,7 @@ A new script step in the weekly run, results shown in the brief:
 - Remove stopped containers, and running containers named `*-test-<pid>` whose pid no longer exists.
 - `docker image prune -a --filter until=720h` (unused images older than 30 days).
 - For each local Supabase stack, `supabase stop` (keeps its data volumes) when its repo had no dev server, commit or transcript activity for 3 days.
-- List each unused volume as a brief row with its size. A volume is removed only when the owner ticks it. **Never pass `--volumes` to any prune.**
+- Inspect each unused volume (labels, created date, and its top-level contents through a throwaway read-only, no-network container) and recommend: Remove for an anonymous volume, or one whose compose stack has no repo on this machine or holds no database; Keep for a live repo's local database, or a named volume nobody can be traced to. Clear removals share one brief question; each Keep is its own row saying what it holds and why. A volume is removed only when the owner ticks it. **Never pass `--volumes` to any prune.**
 - Report reclaimed space. Skip the whole step, with one line in the brief, when the Docker daemon is not running.
 
 ### G. Compressed transcripts, then the monthly tidy

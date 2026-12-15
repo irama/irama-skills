@@ -104,6 +104,15 @@ def main():
     check("one tick is that option", A.resolve(row, {row["key"]: MB.DELETE}) == ("run", MB.DELETE))
     check("two ticks ask", A.resolve(row, {row["key"]: f"{MB.PARK},{MB.DELETE}"}) == ("ask", [MB.PARK, MB.DELETE]), A.resolve(row, {row["key"]: f"{MB.PARK},{MB.DELETE}"}))
     check("a label that holds a comma still reads as one tick", A.resolve(push, {push["key"]: MB.HOLD}) == ("run", MB.HOLD))
+    member = dict(row, bulk=MB.BULK_KEY, recommendation=MB.DELETE)
+    check("a bulk member follows the bulk box: ticked runs its Delete", A.resolve(member, {MB.BULK_KEY: MB.BULK_DELETE}) == ("run", MB.DELETE))
+    check("a bulk member: absent bulk takes its Delete", A.resolve(member, {}) == ("run", MB.DELETE))
+    check("a bulk member: an emptied bulk leaves it alone, even with a stray own note",
+          A.resolve(member, {MB.BULK_KEY: "none", member["key"]: MB.DELETE}) == ("none", None))
+    check("a bulk member: junk in the bulk note asks", A.resolve(member, {MB.BULK_KEY: "Delete half"}) == ("ask", []))
+    vm = {"key": "vol-x", "bulk": MB.VOL_BULK_KEY, "recommendation": MB.REMOVE_VOL, "options": [MB.REMOVE_VOL, MB.KEEP_VOL]}
+    check("a bulk volume follows the volume bulk box", A.resolve(vm, {MB.VOL_BULK_KEY: MB.VOL_BULK_REMOVE}) == ("run", MB.REMOVE_VOL)
+          and A.resolve(vm, {MB.VOL_BULK_KEY: "none"}) == ("none", None))
     check("notes list and dict both read", A.read_notes({"notes": [{"id": "k", "label": "l", "note": "v"}]}) == {"k": "v"} and A.read_notes({"notes": {"k": "v"}}) == {"k": "v"})
 
     # ── apply ────────────────────────────────────────────────────────────────

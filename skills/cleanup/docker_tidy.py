@@ -86,8 +86,59 @@ def project_ids(d):
     return out
 
 
+DATA_HINT = re.compile(r"(db|pg|postgres|mysql|mongo|redis|data|storage)", re.I)
+ANON = re.compile(r"^[0-9a-f]{64}$")
+PEEK_IMAGE = "alpine"  # ponytail: pulled on first peek; the 30-day image tidy may remove it, and the next run pulls it again
+
+
+def what_it_holds(items):
+    """A plain summary of a volume's top-level entries (None: the peek failed)."""
+    if items is None:
+        return "contents not read"
+    if not items:
+        return "nothing (it is empty)"
+    if "PG_VERSION" in items:
+        return "a Postgres database folder"
+    names = [i[:40] for i in items[:6]]
+    return "files " + ", ".join(names) + (f" and {len(items) - 6} more" if len(items) > 6 else "")
+
+
+def owner_repo(project, repos):
+    """The repo on this machine a compose project belongs to: same name, or the same first word (app-local -> app.example.org)."""
+    first = lambda n: re.split(r"[-_.]", n.lower())[0]
+    names = [Path(r["path"]).name for r in repos]
+    return next((n for n in names if n.lower() == project.lower()), None) or next((n for n in names if first(n) == first(project)), None)
+
+
+def describe(name, tools, repos):
+    """Inspect one unused volume: labels, created date, top-level contents. Returns holds, recommendation and why."""
+    rc, o = tools["docker"]("volume", "inspect", name)
+    try:
+        info = (json.loads(o) if rc == 0 else [{}])[0] or {}
+    except (ValueError, IndexError, TypeError, KeyError):
+        info = {}
+    labels = info.get("Labels") or {}
+    created = (info.get("CreatedAt") or "")[:10]
+    rc, o = tools["docker"]("run", "--rm", "--network", "none", "-v", f"{name}:/v:ro", PEEK_IMAGE, "ls", "-A", "/v")
+    holds = what_it_holds(o.split() if rc == 0 else None)
+    project = labels.get("com.docker.compose.project")
+    repo = owner_repo(project, repos) if project else None
+    made = f" Created {created}." if created else ""
+    if project and repo and DATA_HINT.search(labels.get("com.docker.compose.volume") or name):
+        rec, why = "keep", f"It is the local data of the {project} stack, and that stack's repo ({repo}) is still on this machine. Removing it loses that local data for good."
+    elif project and repo:
+        rec, why = "remove", f"It belongs to the {project} stack ({repo}) but holds no database, so the stack recreates it on its next start."
+    elif project:
+        rec, why = "remove", f"Its stack, {project}, has no repo on this machine any more, so nothing will start it again."
+    elif ANON.match(name):
+        rec, why = "remove", "It is an anonymous volume left by a container that no longer exists. Nothing refers to it by name, so nothing will mount it again."
+    else:
+        rec, why = "keep", "It is a named volume with no stack label, so cleanup cannot tell what owns it."
+    return {"holds": holds, "recommendation": rec, "why": why + made}
+
+
 def tidy(d, tools, now=None):
-    """Returns {"skipped": bool, "lines": [...], "volumes": [{"name", "size"}]}."""
+    """Returns {"skipped": bool, "lines": [...], "volumes": [{"name", "size", "holds", "recommendation", "why"}]}."""
     now = now or time.time()
     rc, _ = tools["docker"]("info", "--format", "{{.ServerVersion}}")
     if rc != 0:
@@ -120,10 +171,11 @@ def tidy(d, tools, now=None):
         for v in (json.loads(o) if rc == 0 else None) or []:
             # a Supabase stack's volume is the data of a stack just stopped, never "unused"
             if int(v.get("Links") or 0) == 0 and VOL_OK.match(v.get("Name", "")) and "com.supabase.cli.project" not in (v.get("Labels") or ""):
-                vols.append({"name": v["Name"], "size": v.get("Size") or "unknown size"})
+                vols.append({"name": v["Name"], "size": v.get("Size") or "unknown size",
+                             **describe(v["Name"], tools, (d or {}).get("repos", []))})
     except (ValueError, TypeError, AttributeError):
         lines.append("Could not read the volume list.")
-    lines.append(f"{len(vols)} unused volume(s) listed below. None is removed unless you tick it.")
+    lines.append(f"{len(vols)} unused volume(s) inspected and listed below. None is removed unless you tick it.")
     return {"skipped": False, "lines": lines, "volumes": vols}
 
 

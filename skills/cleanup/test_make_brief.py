@@ -99,8 +99,9 @@ def test_abandoned_inputs(tmp):
     check("unmerged commit: Delete offered but not safe", M.DELETE in row["options"] and not row["delete_safe"])
     M.write_prompt(row, Path(tmp) / "run")
     p = Path(row["prompt"]).read_text()
-    check("prompt has the 12-line budget and the contradiction clause",
-          "12 lines at most" in p and "return what you saw verbatim" in p)
+    check("prompt has the 8-line budget and the contradiction clause",
+          "8 lines at most" in p and "return what you saw verbatim" in p)
+    check("prompt asks for Mission and every Status keyword", "Mission:" in p and all(k in p for k in M.STATUSES))
     check("prompt forbids Delete for unread commits", 'Never "Delete"' in p)
     check("prompt names the answer file", row["answer_path"] in p)
     dp = Path(row["prompt"]).with_suffix("").with_suffix(".diff")
@@ -178,8 +179,8 @@ def test_replay():
 
 def sample_rows(tmp):
     ans = Path(tmp) / "a1.answer.md"
-    ans.write_text("For you: tidy the editor.\nWhat the change does: stops lines\n  jumping — above the caret.\n"
-                   "How far it got: 1 commit.\nWhy it stopped: the thread closed.\nRecommended: Delete\n")
+    ans.write_text("Mission: tidy the editor so lines stop\n  jumping — above the caret.\n"
+                   "Status: **Partial -> Committed** - 1 commit.\nWhy it stopped: the thread closed.\nRecommended: Delete\n")
     ab = {"key": "wt-r-ed-abc1234", "repo": "r", "name": "ed", "path": "/x/ed", "branch": "fix/ed", "tip": "abc1234ff",
           "reason": "1 commit(s) on no default branch", "detached": False, "dirty_files": [], "dirty_count": 0,
           "untracked_count": 0, "commits": 1, "ahead_of_remote_default": 1, "log": "abc1234 fix",
@@ -212,11 +213,13 @@ def test_brief(tmp):
     check("unsafe Delete from a subagent falls back to Park", notes.get("wt-r-ed-abc1234") == M.PARK, notes)
     check("no answer file: default recommendation kept", notes.get("wt-r-new-def5678") == M.DELETE, notes)
     check("no hand-written checked attribute", " checked" not in md)
-    check("every commit listed", "0123456" in md and "1111111" in md and "fix \\| pipe" in md)
+    check("every commit listed by subject, with no SHA", "merge feat into main" in md and "fix \\| pipe" in md
+          and not re.search(r"0123456|1111111", re.sub(r"<textarea[^>]*>", "", md)))
     check("held claim shown", "t1 holds r:push at waiting-on-user" in md)
-    check("multi-line answer joined", "stops lines jumping, above the caret." in md)
-    check("four row labels present",
-          all(f"**{l}:**" in md for l in ["For you", "What the change does", "How far it got", "Why it stopped"]))
+    check("multi-line answer joined", "lines stop jumping, above the caret." in md)
+    check("edge row reads Thread mission, Status keyword, Why it stopped",
+          all(f"**{l}:**" in md for l in ["Thread mission", "Status", "Why it stopped"]) and "**Partial -> Committed** - 1 commit." in md)
+    check("old labels gone", not any(f"**{l}:**" in md for l in M.OLD_LABELS))
     check("diff embedded collapsed", '<details class="example">' in md and "&#8212;" in md)
     check("no raw em dash anywhere", "—" not in md)
     check("Q numbering 1..3", re.findall(r"^## (Q\d+)", md, re.M) == ["Q1", "Q2", "Q3"])
@@ -261,6 +264,67 @@ def test_untrusted_text_cannot_escape(tmp):
     check("every row's tick boxes are rendered", page.count("<fieldset data-note-group") == 3, page.count("<fieldset data-note-group"))
 
 
+def test_bulk(tmp):
+    """Finished rows join one Q1 question; edge rows keep their own, in the Thread mission + Status format."""
+    rows = sample_rows(tmp)
+    ed, new = rows["abandoned"]
+    fin = Path(tmp) / "fin.answer.md"
+    fin.write_text("Mission: A first-run welcome tour for ZERO.\nStatus: Finished -> Merged - The tour is live in production.\n"
+                   "Why it stopped: the thread ended after sign-off.\nRecommended: Delete\n")
+    done = dict(new, key="wt-zero-tope-1234567", repo="zero-app", name="tope", answer_path=str(fin))
+    bad = Path(tmp) / "bad.answer.md"
+    bad.write_text("Mission: x.\nStatus: Done and dusted\nRecommended: Delete\n")
+    odd = dict(new, key="wt-r-odd-7654321", name="odd", commits=0, answer_path=str(bad))
+    dirty = dict(new, key="wt-r-dirty-1111111", name="dirty", dirty_count=1, answer_path=str(fin),
+                 diff={"text": "+lock", "lines": 1, "truncated": False, "stat": ""})
+    rows["abandoned"] = [ed, done, odd, dirty]
+    md = M.render(rows)
+    qs = re.findall(r"^## (Q\d+) (.+?) ::", md, re.M)
+    check("the first question is the bulk finished question", qs[0] == ("Q1", "Delete these finished worktrees?"), qs[:2])
+    check("the bulk line is the owner's format",
+          "- zero-app / tope - Status **Finished -> Merged**: Mission: A first-run welcome tour for ZERO. The tour is live in production.\n" in md,
+          md[md.find("tope"):][:200])
+    check("a bad Status keyword falls back to the facts (no commits, clean: No work started) and still joins the bulk",
+          "/ odd - Status **No work started**" in md)
+    notes = dict(re.findall(r'<textarea data-note="([^"]+)"[^>]*hidden>([^<]*)</textarea>', md))
+    check("bulk members have no fieldset of their own, the bulk is pre-ticked",
+          notes.get(M.BULK_KEY) == M.BULK_DELETE and "wt-zero-tope-1234567" not in notes and "wt-r-odd-7654321" not in notes, notes)
+    check("an uncommitted file keeps a row out of the bulk", "wt-r-dirty-1111111" in notes and done.get("bulk") == M.BULK_KEY
+          and not dirty.get("bulk"))
+    check("the diff shows on the dirty row and the merge row only", md.count('<details class="example">') == 2)
+    check("the verdict counts the bulk as one decision", "approves 4 decisions" in md, re.findall(r"approves \d+ decisions", md))
+    res = {"wt-zero-tope-1234567": {"status": "deleted", "label": M.DELETE, "text": "Deleted the worktree."},
+           "wt-r-odd-7654321": {"status": "deleted", "label": M.DELETE, "text": "Deleted the worktree."},
+           "wt-r-dirty-1111111": {"status": "none", "label": "Left alone", "text": "Left alone."},
+           "wt-r-ed-abc1234": {"status": "none", "label": "Left alone", "text": "Left alone."},
+           "push-r-0123456": {"status": "held", "label": M.HOLD, "text": "Held."}}
+    two = M.render(rows, results=res, consumed="r2-1")
+    check("round two keeps the bulk as Your Q1 answer with each outcome",
+          "## Your Q1 answer: Delete all of them :: 2 worktrees" in two and two.count("**What ran:** Deleted the worktree.") == 2)
+
+
+def test_replay_v2(tmp):
+    """The real 11 and 14 December runs re-rendered in the new format (read at test time, skipped when absent)."""
+    for run_id in ("2026-12-11-2245", "2026-12-14-0801"):
+        rp = Path.home() / ".claude" / "cleanup" / run_id / "rows.json"
+        if not rp.is_file():
+            print(f"skip replay {run_id}: not present")
+            continue
+        rows = json.loads(rp.read_text())
+        md = M.render(rows)
+        n_bulk = sum(1 for a in rows["abandoned"] if a.get("bulk"))
+        edge = len(rows["abandoned"]) - n_bulk
+        print(f"replay {run_id}: {n_bulk} in the bulk question, {edge} edge rows")
+        check(f"{run_id}: bulk question first and finished rows grouped", n_bulk > 0 and "## Q1 Delete these finished worktrees?" in md)
+        check(f"{run_id}: no old labels", not any(f"**{l}:**" in md for l in M.OLD_LABELS))
+        check(f"{run_id}: every edge row has a Status keyword",
+              md.count("**Status:** **") == edge, (md.count("**Status:** **"), edge))
+        page = build_html(md, tmp, "replay-" + run_id)
+        lint = subprocess.run([sys.executable, str(BUILD.parent / "brief-lint.py"), str(Path(tmp) / f"replay-{run_id}.html")],
+                              capture_output=True, text=True)
+        check(f"{run_id}: builds and lints clean", bool(page) and lint.returncode == 0, lint.stdout[-600:])
+
+
 def test_costs():
     base = {"options": [M.MERGE, M.PARK, M.DELETE], "handoffs": [], "tip": "abc1234ff", "commits": 3,
             "ahead_of_remote_default": 0, "dirty_count": 2, "untracked_count": 1, "delete_safe": False}
@@ -298,6 +362,8 @@ def main():
     test_brief(tmp)
     test_costs()
     test_untrusted_text_cannot_escape(tmp)
+    test_bulk(tmp)
+    test_replay_v2(tmp)
     if FAILS:
         print(f"\nFAILED {len(FAILS)}: {FAILS}")
         sys.exit(1)

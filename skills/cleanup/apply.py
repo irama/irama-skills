@@ -57,7 +57,16 @@ def ticked_options(note, options):
 
 
 def resolve(row, notes):
-    """(kind, option or ticked list): run, none or ask. Absent means the recommendation the row showed."""
+    """(kind, option or ticked list): run, none or ask. Absent means the recommendation the row showed.
+    A row shown inside a bulk question (row["bulk"]) follows that question's one box: ticked or absent runs the
+    row's own recommendation, emptied (`none`) leaves every member alone."""
+    if row.get("bulk"):
+        note = (notes.get(row["bulk"]) or "").strip()
+        if note.lower() == "none":
+            return "none", None
+        if not note or note == MB.BULK_OPTIONS.get(row["bulk"]):
+            return "run", row["recommendation"]
+        return "ask", []
     note = (notes.get(row["key"]) or "").strip()
     if not note:
         return "run", row.get("recommendation") or MB.default_recommendation(row)
