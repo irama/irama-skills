@@ -52,6 +52,9 @@ elif a[0] == "run":
     name = a[a.index("-v") + 1].split(":")[0]
     if name in st.get("unreadable", []):
         sys.exit(1)
+    if name in st.get("ls_failed", []):  # the container started but ls failed: no end marker
+        print("__LS__")
+        sys.exit(0)
     print("latest: Pulling from library/alpine", file=sys.stderr)
     print("\n".join(["__LS__"] + st.get("contents", {}).get(name, []) + ["__END__"]))
 elif a[:2] == ["volume", "rm"]:
@@ -108,7 +111,7 @@ def main():
     check("an unlabelled named volume: Keep, with its contents and why", out["volumes"][0]["recommendation"] == "keep"
           and out["volumes"][0]["holds"] == "nothing (it is empty)" and "cannot tell what owns it" in out["volumes"][0]["why"], out["volumes"])
     check("the peek mounts the volume read-only with no network",
-          ["docker", "run", "--rm", "-q", "--network", "none", "-v", "old_data:/v:ro", DT.PEEK_IMAGE, "sh", "-c", "echo __LS__; ls -A /v; echo __END__"] in log,
+          ["docker", "run", "--rm", "-q", "--network", "none", "-v", "old_data:/v:ro", DT.PEEK_IMAGE, "sh", "-c", "echo __LS__ && ls -A /v && echo __END__"] in log,
           [c for c in log if c[1] == "run"])
 
     # inspection: an anonymous volume, a live repo's database, a stack whose repo is gone
@@ -117,13 +120,18 @@ def main():
                                {"Name": "app-local_db-data", "Size": "5GB", "Links": 0},
                                {"Name": "gone-stack_cache", "Size": "1MB", "Links": 0},
                                {"Name": "app-local_cache", "Size": "2GB", "Links": 0},
-                               {"Name": "blind", "Size": "1MB", "Links": 0}],
-               unreadable=["blind"],
+                               {"Name": "blind", "Size": "1MB", "Links": 0},
+                               {"Name": "app-local_redis", "Size": "1MB", "Links": 0},
+                               {"Name": "app-local_tmp", "Size": "1MB", "Links": 0},
+                               {"Name": "app-local_empty", "Size": "0B", "Links": 0},
+                               {"Name": "half", "Size": "1MB", "Links": 0}],
+               unreadable=["blind"], ls_failed=["half"],
                inspect={"app-local_db-data": {"CreatedAt": "2026-10-01T00:00:00Z", "Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "db-data"}},
                         "gone-stack_cache": {"Labels": {"com.docker.compose.project": "gone-stack"}},
+                        "app-local_empty": {"Labels": {"com.docker.compose.project": "app-local"}},
                         "app-local_cache": {"Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "cache"}}},
                contents={"app-local_db-data": ["PG_VERSION", "base", "global"], anon: ["a", "b", "c", "d", "e", "f", "g"],
-                         "app-local_cache": ["PG_VERSION", "base"]})
+                         "app-local_cache": ["PG_VERSION", "base"], "app-local_redis": ["appendonlydir"], "app-local_tmp": ["x.bin"]})
     (fake / "state.json").write_text(json.dumps(st2))
     got = {v["name"]: v for v in DT.tidy(d, tools)["volumes"]}
     check("an anonymous volume: Remove, with its files listed", got[anon]["recommendation"] == "remove"
@@ -138,6 +146,11 @@ def main():
     check("a volume the peek could not read is kept", got["blind"]["recommendation"] == "keep"
           and got["blind"]["holds"] == "contents not read", got["blind"])
     check("pull messages on stderr never read as files", "Pulling" not in json.dumps(got))
+    check("a Redis 7 append-only folder reads as a database", "holds a database" in got["app-local_redis"]["why"], got["app-local_redis"])
+    check("a live repo's non-empty volume with no known marker is kept", got["app-local_tmp"]["recommendation"] == "keep", got["app-local_tmp"])
+    check("a listing with no end marker counts as unread, so it is kept", got["half"]["recommendation"] == "keep"
+          and got["half"]["holds"] == "contents not read", got["half"])
+    check("a live repo's empty volume may go", got["app-local_empty"]["recommendation"] == "remove", got["app-local_empty"])
     (fake / "state.json").write_text(json.dumps(state))
 
     # an active repo keeps its Supabase stack
