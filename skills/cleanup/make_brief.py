@@ -739,7 +739,8 @@ def render(rows, read_only=False, results=None, consumed=None):
             f"({plural(pushed[PUSH_NOW], 'commit')} to the remote), push {tally[PUSH_LATER]} after their running work lands "
             f"({plural(pushed[PUSH_LATER], 'commit')}), hold {tally[HOLD]}, and {road_txt} for the "
             f"{plural(len(ab), 'abandoned worktree')}" + (f" (the merges ship {plural(merged, 'commit')})" if roads[MERGE] else "")
-            + (f", {len(fin)} of the deletes in one question" if fin else "") + ".")
+            + (f", {len(fin)} of the deletes in one question" if fin else "")
+            + (f", and remove {plural(len(vbulk), 'unused Docker volume')} for good" if vbulk else "") + ".")
     if results:
         call = results_call(results)
     md = [f"""---

@@ -50,7 +50,10 @@ elif a[:2] == ["volume", "inspect"]:
     print(json.dumps([st.get("inspect", {}).get(a[2], {})]))
 elif a[0] == "run":
     name = a[a.index("-v") + 1].split(":")[0]
-    print("\n".join(st.get("contents", {}).get(name, [])))
+    if name in st.get("unreadable", []):
+        sys.exit(1)
+    print("latest: Pulling from library/alpine", file=sys.stderr)
+    print("\n".join(["__LS__"] + st.get("contents", {}).get(name, []) + ["__END__"]))
 elif a[:2] == ["volume", "rm"]:
     st["volumes"] = [v for v in st["volumes"] if v["Name"] != a[2]]
 json.dump(st, open(d + "/state.json", "w"))
@@ -105,16 +108,22 @@ def main():
     check("an unlabelled named volume: Keep, with its contents and why", out["volumes"][0]["recommendation"] == "keep"
           and out["volumes"][0]["holds"] == "nothing (it is empty)" and "cannot tell what owns it" in out["volumes"][0]["why"], out["volumes"])
     check("the peek mounts the volume read-only with no network",
-          ["docker", "run", "--rm", "--network", "none", "-v", "old_data:/v:ro", DT.PEEK_IMAGE, "ls", "-A", "/v"] in log, [c for c in log if c[1] == "run"])
+          ["docker", "run", "--rm", "-q", "--network", "none", "-v", "old_data:/v:ro", DT.PEEK_IMAGE, "sh", "-c", "echo __LS__; ls -A /v; echo __END__"] in log,
+          [c for c in log if c[1] == "run"])
 
     # inspection: an anonymous volume, a live repo's database, a stack whose repo is gone
     anon = "ab" * 32
     st2 = dict(state, volumes=[{"Name": anon, "Size": "40MB", "Links": 0},
                                {"Name": "app-local_db-data", "Size": "5GB", "Links": 0},
-                               {"Name": "gone-stack_cache", "Size": "1MB", "Links": 0}],
+                               {"Name": "gone-stack_cache", "Size": "1MB", "Links": 0},
+                               {"Name": "app-local_cache", "Size": "2GB", "Links": 0},
+                               {"Name": "blind", "Size": "1MB", "Links": 0}],
+               unreadable=["blind"],
                inspect={"app-local_db-data": {"CreatedAt": "2026-10-01T00:00:00Z", "Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "db-data"}},
-                        "gone-stack_cache": {"Labels": {"com.docker.compose.project": "gone-stack"}}},
-               contents={"app-local_db-data": ["PG_VERSION", "base", "global"], anon: ["a", "b", "c", "d", "e", "f", "g"]})
+                        "gone-stack_cache": {"Labels": {"com.docker.compose.project": "gone-stack"}},
+                        "app-local_cache": {"Labels": {"com.docker.compose.project": "app-local", "com.docker.compose.volume": "cache"}}},
+               contents={"app-local_db-data": ["PG_VERSION", "base", "global"], anon: ["a", "b", "c", "d", "e", "f", "g"],
+                         "app-local_cache": ["PG_VERSION", "base"]})
     (fake / "state.json").write_text(json.dumps(st2))
     got = {v["name"]: v for v in DT.tidy(d, tools)["volumes"]}
     check("an anonymous volume: Remove, with its files listed", got[anon]["recommendation"] == "remove"
@@ -124,6 +133,11 @@ def main():
           and "2026-10-01" in got["app-local_db-data"]["why"], got["app-local_db-data"])
     check("a stack with no repo left: Remove", got["gone-stack_cache"]["recommendation"] == "remove"
           and "no repo on this machine" in got["gone-stack_cache"]["why"], got["gone-stack_cache"])
+    check("a database found by the peek is kept whatever its name", got["app-local_cache"]["recommendation"] == "keep"
+          and "holds a database" in got["app-local_cache"]["why"], got["app-local_cache"])
+    check("a volume the peek could not read is kept", got["blind"]["recommendation"] == "keep"
+          and got["blind"]["holds"] == "contents not read", got["blind"])
+    check("pull messages on stderr never read as files", "Pulling" not in json.dumps(got))
     (fake / "state.json").write_text(json.dumps(state))
 
     # an active repo keeps its Supabase stack
@@ -160,6 +174,7 @@ def main():
     check("a clear removal joins the volume bulk question, under a short name", "Remove these unused Docker volumes?" in md
           and f'data-note="{MB.VOL_BULK_KEY}"' in md and f"anonymous volume {anon[:12]} (40MB): holds files a. It is an anonymous volume." in md
           and f'data-note="vol-{anon}"' not in md)
+    check("the verdict says untouched removes the bulk volumes", "remove 1 unused Docker volume for good" in md)
     (fake / "calls.log").unlink()
     run2 = tmp / "run2"
     run2.mkdir()

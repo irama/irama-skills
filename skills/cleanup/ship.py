@@ -71,6 +71,7 @@ def sh(cmd, cwd, timeout=RUN_TIMEOUT):
 HEADLESS = ("This session is headless: nobody can see or answer it. Post no Agent X bubble, ask or done note "
             "(no xagent-ask, no brief-deliver) and write no closing note; report only through the CLEANUP-RESULT line.")
 REG = Path(HERE).parent / "threads" / "assets" / "register.py"
+OWNED = ("claimed", "in-progress", "blocked", "waiting-on-user", "waiting-on-machine")  # every state the register still treats as held
 
 
 def release_own_claims(repo_name):
@@ -84,7 +85,7 @@ def release_own_claims(repo_name):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
     keys = [c["key"] for t in threads if t.get("session") == sid for c in t.get("claims", [])
-            if c["key"].split(":")[0] == repo_name and c.get("state") in ("claimed", "in-progress")]
+            if c["key"].split(":")[0] == repo_name and c.get("state") in OWNED]
     for k in keys:
         subprocess.run([sys.executable, str(REG), "sign-off", k, "--status", "handed-off", "--note", "handed to a headless cleanup ship run"],
                        capture_output=True, text=True, timeout=30)

@@ -88,6 +88,7 @@ def project_ids(d):
 
 DATA_HINT = re.compile(r"(db|pg|postgres|mysql|mongo|redis|data|storage)", re.I)
 ANON = re.compile(r"^[0-9a-f]{64}$")
+DB_FILES = {"PG_VERSION", "ibdata1", "mysql", "dump.rdb", "appendonly.aof", "WiredTiger", "mongod.lock"}  # top-level markers of a database folder
 PEEK_IMAGE = "alpine"  # ponytail: pulled on first peek; the 30-day image tidy may remove it, and the next run pulls it again
 
 
@@ -119,12 +120,21 @@ def describe(name, tools, repos):
         info = {}
     labels = info.get("Labels") or {}
     created = (info.get("CreatedAt") or "")[:10]
-    rc, o = tools["docker"]("run", "--rm", "--network", "none", "-v", f"{name}:/v:ro", PEEK_IMAGE, "ls", "-A", "/v")
-    holds = what_it_holds(o.split() if rc == 0 else None)
+    rc, o = tools["docker"]("run", "--rm", "-q", "--network", "none", "-v", f"{name}:/v:ro", PEEK_IMAGE, "sh", "-c", "echo __LS__; ls -A /v; echo __END__")
+    # Output mixes stdout and stderr (pull progress, warnings): only the lines after the marker are the listing.
+    m = re.search(r"__LS__\n(.*?)__END__", o, re.S) if rc == 0 else None
+    items = m.group(1).split() if m else None
+    holds = what_it_holds(items)
+    is_db = bool(items) and bool(DB_FILES & set(items))
     project = labels.get("com.docker.compose.project")
     repo = owner_repo(project, repos) if project else None
     made = f" Created {created}." if created else ""
-    if project and repo and DATA_HINT.search(labels.get("com.docker.compose.volume") or name):
+    if items is None:
+        rec, why = "keep", "Cleanup could not look inside it, so it cannot prove there is no database in it."
+    elif is_db:
+        rec, why = "keep", (f"It holds a database{f' of the {project} stack' if project else ''}. Removing it loses that data for good; "
+                            "remove it only if you know the data lives somewhere else.")
+    elif project and repo and DATA_HINT.search(labels.get("com.docker.compose.volume") or name):
         rec, why = "keep", f"It is the local data of the {project} stack, and that stack's repo ({repo}) is still on this machine. Removing it loses that local data for good."
     elif project and repo:
         rec, why = "remove", f"It belongs to the {project} stack ({repo}) but holds no database, so the stack recreates it on its next start."
