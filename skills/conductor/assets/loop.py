@@ -608,13 +608,18 @@ def run_dir_for(r):
 
 def resolve_tickets(r):
     """A ticket entry that names a folder (absolute, or relative to the run's repo) becomes the
-    folder's `*.md` files, sorted, read when the run starts. An earlier run in the programme (a plan
+    folder's `*.md` files, sorted, read when the run starts. A local path not ending `.md` is a
+    folder even when missing (then empty). An earlier run in the programme (a plan
     run) can then write the tickets a later run builds. Returns (tickets, empty folders)."""
     out, empty = [], []
     for t in r.get("tickets", []):
-        cand = Path(t) if os.path.isabs(str(t)) else Path(r["repo"]) / str(t)
-        if "://" not in str(t) and not str(t).startswith("#") and cand.is_dir():
-            files = sorted(str(f) for f in cand.glob("*.md") if f.is_file())
+        t_ = str(t)
+        cand = Path(t_) if os.path.isabs(t_) else Path(r["repo"]) / t_
+        local = "://" not in t_ and not t_.startswith("#") and "/" in t_
+        # a local path that is not a .md file names a folder, even when it is missing: git keeps no
+        # empty folder, so a plan run that wrote no tickets leaves no folder behind
+        if local and (cand.is_dir() or not t_.endswith(".md")):
+            files = sorted(str(f) for f in cand.glob("*.md") if f.is_file()) if cand.is_dir() else []
             if not files:
                 empty.append(str(cand))
             out += files

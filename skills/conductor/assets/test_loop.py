@@ -573,6 +573,15 @@ class Gates(Base):
         L.tick()
         self.assertEqual(len([e for e in self.prog()["events"] if e["kind"] == "needs"]), 1, "one event, not one per tick")
 
+    def test_missing_ticket_folder_counts_as_empty(self):
+        self.init([("build", ["docs/plans/never-written/issues"], [])])
+        L.tick()
+        p = self.prog()
+        self.assertEqual(self.rn(p, "build")["status"], "waiting")
+        self.assertEqual(len([e for e in p["events"] if e["kind"] == "needs" and e["run"] == "build"]), 1)
+        self.assertEqual(L.resolve_tickets({"repo": "/r", "tickets": ["#3", "https://x/y/1", "/r/a.md"]}),
+                         (["#3", "https://x/y/1", "/r/a.md"], []))
+
     def test_gate_with_no_brief_fails_its_runs(self):
         self.init_gate([("a", ["1"], [])], [], ["a"], ["listen"])
         path = self.fx.root / "prog" / "programme.json"
