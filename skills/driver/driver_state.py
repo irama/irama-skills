@@ -509,7 +509,7 @@ def _pnpm_fresh(work, tmp):
     return fresh
 
 
-def _link_shared(work, tmp, node_modules=True):
+def _link_shared(work, tmp, node_modules=True, ignored_only=False):
     """Symlink --work's gitignored dependencies and env files into the gate worktree.
 
     A fresh checkout has no node_modules or .env.local, so a Node gate would fail
@@ -532,6 +532,9 @@ def _link_shared(work, tmp, node_modules=True):
     wanted += sorted(n for n in os.listdir(work)
                      if (n == ".env" or n.startswith(".env."))
                      and os.path.isfile(os.path.join(work, n)) and not _tracked(work, n))
+    if ignored_only:  # a link git does not ignore would be swept into a commit by `git add -A`
+        wanted = [n for n in wanted
+                  if _git(tmp, "check-ignore", "-q", "--", n).returncode == 0]
     linked = []
     for rel in wanted:
         src, dst = os.path.join(work, rel), os.path.join(tmp, rel)
@@ -1034,6 +1037,22 @@ def cmd_env(args):
     return 0
 
 
+def cmd_link_env(args):
+    """Symlink the main checkout's untracked top-level .env / .env.* files into a run or ticket
+    worktree, so its tests and the land gate (which links env from --work) find them. Links
+    only files the worktree's gitignore covers, so no commit picks a link up. Never replaces a
+    path that exists. Prints the files linked."""
+    source = args.source
+    if not source:
+        common = _git_common_dir(args.worktree)
+        if not common:
+            print(f"not a git worktree: {args.worktree}", file=sys.stderr)
+            return 1
+        source = os.path.dirname(common)
+    print(json.dumps(_link_shared(source, args.worktree, node_modules=False, ignored_only=True)))
+    return 0
+
+
 def cmd_get_status(args):
     state = load_state(args.run_dir)
     entry = state.get(args.ticket_id)
@@ -1288,6 +1307,12 @@ def build_parser():
     s = sub.add_parser("env", help="print the run's identity as shell assignments")
     s.add_argument("run_dir")
     s.set_defaults(func=cmd_env)
+
+    s = sub.add_parser("link-env", help="symlink the main checkout's untracked .env files "
+                       "into a run or ticket worktree")
+    s.add_argument("worktree")
+    s.add_argument("--from", dest="source", help="checkout to link from (default: the main one)")
+    s.set_defaults(func=cmd_link_env)
 
     s = sub.add_parser("get-status")
     s.add_argument("run_dir")
@@ -1622,6 +1647,27 @@ def selftest_land():
         assert _pnpm_fresh(repo, cand) == [], "install record matches: link"
         assert _link_shared(repo, cand, node_modules=False) == []
         assert not os.path.lexists(os.path.join(cand, "node_modules"))
+        # (u1) link-env puts the main checkout's untracked .env.local into a worktree and keeps
+        # an existing link.
+        with open(os.path.join(repo, ".env.local"), "w") as f:
+            f.write("K=v\n")
+        with open(os.path.join(repo, ".git", "info", "exclude"), "a") as f:
+            f.write(".env.local\n")
+        envwt = os.path.join(repo, ".git", "envwt")
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", envwt, "feature"],
+                       check=True)
+        assert cmd_link_env(argparse.Namespace(worktree=envwt, source=None)) == 0
+        assert os.path.islink(os.path.join(envwt, ".env.local"))
+        assert os.path.realpath(os.path.join(envwt, ".env.local")) == \
+            os.path.realpath(os.path.join(repo, ".env.local"))
+        assert _link_shared(repo, envwt, node_modules=False) == [], "an existing link is kept"
+        with open(os.path.join(repo, ".env.unignored"), "w") as f:
+            f.write("K=v\n")
+        assert cmd_link_env(argparse.Namespace(worktree=envwt, source=None)) == 0
+        assert not os.path.lexists(os.path.join(envwt, ".env.unignored")), "never link an unignored file"
+        os.unlink(os.path.join(repo, ".env.unignored"))
+        os.unlink(os.path.join(repo, ".env.local"))
+        print("ok: (u1) link-env links the main checkout's untracked env files into a worktree")
     print("ok: (u) the lockfile is compared with what node_modules was installed from")
 
     # (u2) a fresh install links no node_modules at any depth, so the root install
