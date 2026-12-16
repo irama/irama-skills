@@ -106,7 +106,10 @@ disown
 ```
 
 **Worktrees.** `EnterWorktree` does not run headless: create each ticket worktree with
-`git worktree add -b <ticket-branch> <path> "driver/$RUN_ID"`. **Skip step 5 item 11:** remove no
+`git worktree add -b "ticket/<slug>-$RUN_ID" <path> "driver/$RUN_ID"`, where `<slug>` is the
+sanitised slug plus short hash of the full ticket reference that the Notes section requires
+(letters, digits and hyphens only, for example `ticket/188-3f2a-$RUN_ID`). Keep that shape: each worker is a fresh session, and the foreign-branch commit hook lets it commit only
+on `ticket/<id>-<run_id>` or `driver/<run_id>` of a live run. **Skip step 5 item 11:** remove no
 ticket worktree and delete no branch, in any attempt. Skip step 8's teardown too, so `$WORK` (the
 run worktree) and the integration branch survive. The conductor's loop does all of this cleanup.
 After it records `landed_sha` and checks ancestry, it removes the ticket worktrees and their

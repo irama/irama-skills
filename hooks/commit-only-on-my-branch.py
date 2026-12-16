@@ -8,7 +8,14 @@ not help: the gap between reading and committing is exactly where it moves.
 
 Allowed: the default branch, and any branch this session created itself (recorded
 by the companion PostToolUse hook when `git switch -c` / `git checkout -b` /
-`git worktree add -b` or EnterWorktree runs). Everything else is somebody else's branch.
+`git worktree add -b` or EnterWorktree runs), and, inside a linked worktree, a branch a
+live /driver run owns: its integration branch `driver/<run_id>` or one of its
+`ticket/<id>-<run_id>` branches (the name background /driver must give them). A run is live when it leases tickets in
+`<git-common-dir>/driver-claims.json` (markdown trackers), or when its run dir
+`.scratch/driver-runs/<run_id>/` in the main checkout has state.json and no finished.json. Background workers run as fresh sessions,
+so they never recorded the branch the run made for them. A linked worktree's HEAD does
+not move under another thread, which is the incident this hook exists for, so the lease
+is not honoured in the main checkout. Everything else is somebody else's branch.
 
 Escape hatch: set ALLOW_FOREIGN_BRANCH_COMMIT=1 in the command when the commit
 really does belong on a branch another session made.
@@ -69,6 +76,48 @@ def mine(session_id):
         return set()
 
 
+def owns(run_id, branch):
+    return branch == "driver/" + run_id or (
+        branch.startswith("ticket/") and branch.endswith("-" + run_id))
+
+
+def live_runs(common):
+    """Run ids of unfinished /driver runs, from the main checkout's run dirs."""
+    # ponytail: only background runs write finished.json, so an interactive run's dir reads as
+    # live until it is deleted. The grant stays narrow anyway: that run's branches, in a linked
+    # worktree. Check the run lock instead if this ever grants too much.
+    runs = os.path.join(os.path.dirname(common), ".scratch", "driver-runs")
+    try:
+        names = os.listdir(runs)
+    except OSError:
+        return []
+    return [n for n in names
+            if os.path.isfile(os.path.join(runs, n, "state.json"))
+            and not os.path.exists(os.path.join(runs, n, "finished.json"))]
+
+
+def leased(cwd, branch):
+    """True when a live /driver run owns `branch` and cwd is a linked worktree."""
+    git_dir = git(cwd, "rev-parse", "--absolute-git-dir")
+    common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not git_dir or not common or os.path.realpath(git_dir) == os.path.realpath(common):
+        return False
+    if any(owns(r, branch) for r in live_runs(common)):
+        return True
+    try:
+        with open(os.path.join(common, "driver-claims.json"), encoding="utf-8") as fh:
+            leases = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    for lease in leases.values() if isinstance(leases, dict) else ():
+        run_id = lease.get("run_id") if isinstance(lease, dict) else None
+        if not run_id:
+            continue
+        if branch == lease.get("branch") or owns(run_id, branch):
+            return True
+    return False
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -83,6 +132,8 @@ def main():
     if not branch or branch == "HEAD":       # detached: not a shared-branch risk
         return
     if branch in DEFAULTS or branch in mine(payload.get("session_id", "")):
+        return
+    if leased(cwd, branch):
         return
 
     print(json.dumps({
