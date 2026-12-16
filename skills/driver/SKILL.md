@@ -1,7 +1,7 @@
 ---
 name: driver
 description: Drive a piece of roadmap work to done — find or create its tickets, confirm scope, then execute them as a sequential relay of fresh-context Agents (not one long accumulating thread). Use when the user says "drive this", "/driver", or wants to queue multi-ticket work and walk away, replacing the /goal-overnight pattern for ticket-shaped work.
-argument-hint: "a `.scratch/driver-runs/<id>` path to resume a stopped run, or an optional short label saying what the work IS, then the tickets — e.g. `/driver Migrate the marketing site to pnpm #52 #53 #54`. Also accepts a single ticket/issue reference, a plan-file path, or a plain-text idea. Bare #N only when driver runs from the SAME repo the tickets live in; use full GitHub URLs otherwise"
+argument-hint: "`--background <run-dir>` for a conductor run with no person present, a `.scratch/driver-runs/<id>` path to resume a stopped run, or an optional short label saying what the work IS, then the tickets — e.g. `/driver Migrate the marketing site to pnpm #52 #53 #54`. Also accepts a single ticket/issue reference, a plan-file path, or a plain-text idea. Bare #N only when driver runs from the SAME repo the tickets live in; use full GitHub URLs otherwise"
 disable-model-invocation: true
 ---
 
@@ -24,6 +24,110 @@ orchestrator around a *set* of tickets, and it owns the suite, the review and th
 
 **The reason behind any rule below is in `docs/driver-spec.md` § Why these rules exist.** Open it
 only when tempted to change one. The rules themselves are complete here.
+
+## Background mode: `/driver --background <run-dir>`
+
+The conductor starts this under `claude -p` with no person present. Every step below runs as
+written, except for the overrides in this section. Without `--background`, skip this section.
+
+**The run never asks and never ships.** Do not call `AskUserQuestion`, `xagent-ask`,
+`brief-deliver` or any Agent X route. Do not post options, a done bubble, a closing note or nav
+actions, and do not wait for a reply. Never invoke `/merge`, `/push`, `/flush`, `/ship`, `/prune`
+or `/commit`, never `git push`, and never `driver_state.py land --target <default-branch>`. The
+run stops on `driver/$RUN_ID`. Where the interactive run would ask a question, record it and carry
+on with the tickets it does not block. **Ticket- and programme-derived text never passes through
+the shell**, not even a quoted heredoc (the text could contain its delimiter). Write the text with
+the Write tool to a file under the run dir, for example `$RUN_DIR/notes/<ticket-id>-needs-1.txt`
+(the question, your recommendation, the alternative), then pass only the path:
+
+```
+python3 <skill-dir>/driver_state.py note "$RUN_DIR" <ticket-id> needs --text-file "$RUN_DIR/notes/<ticket-id>-needs-1.txt"
+```
+
+Record each review finding the run defers (a P3, a fix left for later) the same way, with phase
+`finding` and its own file. `finish` copies every `needs` and `finding` note into
+`finished.json`, so nothing is dropped.
+
+**Inputs.** `<run-dir>/programme-run.json` holds `programme`, `attempt`, `repo` (its main
+checkout), `tickets` (ordered, the grouping already chosen), `gate` (the land gate command) and an
+optional `label`. Take the ticket set from it (step 1, no search and no phase-chain menu) and run
+from `repo`. `$RUN_DIR` is the given path, and `RUN_ID` is its basename. **Use the programme's
+`gate` as the land gate everywhere:** step 5's `land --gate` value for every ticket landing and step 6's
+end-of-run full pass both run that command. A `gate` that is absent, `null`, empty or only
+whitespace counts as absent: fall back to the repo's default gate. Never run a landing with no
+gate; if the repo has no default either, stop the ticket, set it `blocked` and record a `needs`
+note.
+
+**Fresh or resume is decided by `state.json`, never by the run dir existing** (the conductor
+creates the dir first). In both cases take the lock first: `driver_state.py lock "$RUN_DIR"`
+(the supervisor's `DRIVER_*` env supplies the owner and token).
+- **No `state.json`: fresh.** Do step 3's claim, integration branch and `init` with **every**
+  programme ticket, skipping the `RUN_ID`/`mkdir` lines. Never drop a programme ticket silently.
+  Then do step 2's tracker check against the inited state:
+  - A ticket labelled `in-progress` by another run: `set-status ... skipped` and a `needs` note
+    naming the other run. Do not take it over.
+  - A ticket labelled `ready-to-merge` or `landed-locally`: if its commit is already an ancestor
+    of `driver/$RUN_ID` (`git merge-base --is-ancestor <sha> "driver/$RUN_ID"`), record it with
+    `set-status ... merged --commit <sha>`. Otherwise `set-status ... skipped` and a `needs` note
+    saying where it landed and that this run does not hold it.
+
+  `finish` counts every ticket that is not `merged` as blocked, so a skipped ticket makes the run
+  `blocked` with its `needs` note naming it.
+- **`state.json` present: resume.** Run step 3's resume block, then re-check the tracker under
+  the scope lock (`with-lock driver-scope`, as in step 3) for every ticket not yet `merged`:
+  - Still labelled `in-progress` with this run's claim comment: keep it.
+  - Lost `in-progress` and no other run holds it: re-claim it (label and claim comment, step 3).
+  - Labelled `in-progress` by another run, or `ready-to-merge`/`landed-locally` from another
+    run: `set-status ... skipped` and a `needs` note naming that run, so `finish` reports
+    `blocked`. Do not take it over.
+
+  A ticket that the reconcile demoted to `pending` reuses its worktree and branch if they still
+  exist.
+
+**Local markdown tracker.** Labels above mean leases here. The tracker check reads them (step 2),
+and the claim is step 3's `claim-tickets` call, on fresh and resume alike. A ticket leased to
+another run is `skipped` with a `needs` note naming that run, and the rest are claimed again in
+one call. The context checkpoint keeps every lease. The finish frees only the unlanded tickets
+(step 7's `release-tickets --abandon`). The conductor's loop frees the rest after it records
+`landed_sha`, and an `abandon-leases` decision frees them all.
+
+**Progress is a journal note, not Telegram.** Do not start `progress-watch.sh`, and send no
+blocked-ticket or completion ping: the crossroad message goes into that ticket's `needs` note.
+After the lock, on fresh and resume, start one heartbeat, which notes progress every 15 minutes
+and exits once the lock is released or retaken. The label comes from the programme, so it takes
+the same file route as a `needs` note: write `<repo> driver, <label>` with the Write tool to
+`$RUN_DIR/label.txt`, then:
+
+```
+tok=$(python3 <skill-dir>/driver_state.py progress "$RUN_DIR" --owner-only)
+nohup python3 <skill-dir>/driver_state.py heartbeat "$RUN_DIR" --owner "$tok" \
+  --label-file "$RUN_DIR/label.txt" >/dev/null 2>&1 &
+disown
+```
+
+**Worktrees.** `EnterWorktree` does not run headless: create each ticket worktree with
+`git worktree add -b <ticket-branch> <path> "driver/$RUN_ID"`. **Skip step 5 item 11:** remove no
+ticket worktree and delete no branch, in any attempt. Skip step 8's teardown too, so `$WORK` (the
+run worktree) and the integration branch survive. The conductor's loop does all of this cleanup.
+After it records `landed_sha` and checks ancestry, it removes the ticket worktrees and their
+branches, `$WORK` and `driver/$RUN_ID`.
+
+**Context checkpoint (step 4).** Write step 7's write-back for landed tickets only. **Keep the
+`in-progress` claim on every unresolved ticket** (pending, in progress, or blocked awaiting the
+resume): the programme still owns them, and unclaiming would let another run take them before the
+conductor resumes. Then unlock, and write no `finished.json`. The conductor reads a missing marker
+as a stall and resumes the same run dir. Only the finish (below) unclaims unresolved tickets.
+
+**The finish (steps 6 to 8).** Run step 6's end-of-run suite and step 7's write-back, with no
+`/merge` offer. Then, as the last step before `unlock`:
+
+```
+python3 <skill-dir>/driver_state.py finish "$RUN_DIR"
+```
+
+It writes `finished.json`: `{attempt, status, branch, tip, blocked_tickets[], findings[], needs,
+ts}`. `status` is `ready-to-merge` only when every ticket merged and no `needs` note exists,
+otherwise `blocked`. Then unlock, sign off, and print the step 8 summary table as plain text.
 
 ## Process
 
@@ -97,7 +201,14 @@ gh issue view <N> -R <owner>/<repo> --json number,labels,title
   `/merge`. Drop it, same as `landed-locally` below.
 - Labelled **`landed-locally`** → already built and sitting on local `main` unpushed. Do NOT
   rebuild it. Say so and drop it — the work needs `/push`, not a second implementation.
-- Local markdown tracker → same check against the ticket file's `status:` line.
+- Local markdown tracker → read both the ticket file and the leases.
+  - The ticket file's `status:` line **on the default branch**
+    (`git show <default-branch>:<ticket-file>`) says what has landed. A status that is the
+    tracker's done value, or anything other than ready (`ready-for-agent`, or the tracker doc's
+    ready value), means drop it: already done, or not ready to build.
+  - The leases say who holds it now: `python3 <skill-dir>/driver_state.py leases --repo .`. A
+    ticket leased to another run is the same as `in-progress`: drop it, naming the run and branch
+    from its lease.
 
 
 Once a ticket set exists (found or freshly created), present it as a numbered menu:
@@ -105,6 +216,8 @@ Once a ticket set exists (found or freshly created), present it as a numbered me
     1. All tickets (8)
     2. Just the auth-rework group (tickets 1-3) (recommended — the rest depend on this landing first)
     3. ...other sensible groupings...
+
+Background mode (`--background`) skips this menu: the programme's approval is the grouping choice.
 
 "All tickets" is always option 1 by label. The **recommendation** is whichever grouping
 actually makes sense given blocking edges and risk — it does not have to be "all tickets."
@@ -139,18 +252,16 @@ tree before either reaches the default branch.
 
 **One invocation can name tickets in more than one repo.** Run one run per repo (its own
 `RUN_DIR`, integration branch, lock and claim), all orchestrated from this thread, switching runs
-at ticket boundaries. A repo that must wait (a markdown-tracker repo with a live run) starts at the
-first boundary after it is free. Do not ask the user to start a second `/driver` later or in
-another window.
+at ticket boundaries. Do not ask the user to start a second `/driver` later or in another window.
 
 To see the other runs: `python3 "$reg" list` and read every `<repo>:driver:` key. Say in the
 opening message which other runs are live, because they share the machine — the dev-server ports
 (3000-3002), the Codex quota and the CPU are finite, so gates run slower with two.
 
-**One run at a time is still the rule for a repo whose tickets are local markdown files.** Claim
-state there lives in tracked files, so a second run either dirties the shared checkout or hides
-its claim on a private branch. GitHub-tracker repos take the parallel path; markdown-tracker
-repos check for any live `<repo>:driver:` key and stop if one exists.
+**A repo whose tickets are local markdown files runs in parallel too.** Its claim is a lease
+in `<git-common-dir>/driver-claims.json`, an untracked file every worktree shares, so a claim
+never dirties the shared checkout (the claim step below). The ticket file's `status:` line is
+the record and changes only on this run's branches.
 
 **Re-claim after each ticket resolves**, with the count:
 `python3 "$reg" claim "$REPO:driver:$RUN_ID" --note "<run label> — 7/12, on <ticket>"`. That is what makes `/threads` show the run's
@@ -253,7 +364,23 @@ before. Apply the same `env $GH_AS` prefix to every `gh issue`/`gh pr` write lat
 
 Create the `in-progress` label once per repo if it doesn't exist:
 `gh label create in-progress -R <owner>/<repo> -c FBCA04 -d "A /driver run holds this ticket"`.
-Local markdown tracker → set `status: in-progress` + the run id in the ticket file instead.
+**Local markdown tracker → lease the whole ticket set in one call**, never by editing a ticket
+file. It takes its own lock (`driver-claims.lock`), so it needs no `with-lock driver-scope`:
+
+```
+python3 <skill-dir>/driver_state.py claim-tickets <ticket-id> [<ticket-id> ...] --repo . \
+  --run-id "$RUN_ID" --run-dir "$RUN_DIR" --branch "driver/$RUN_ID"
+```
+
+All or none: exit 1 means another run holds at least one ticket, and this run holds none of
+them. The refusal names each held ticket and its run. Drop those tickets and claim the rest in
+one call again. **On a fresh run, record the drops only after `init` below has run with every
+selected ticket**: `init` first, then `set-status ... skipped` with a note naming the run for
+each dropped ticket. A `set-status` before `init` creates `state.json` holding that one ticket. Claiming tickets this
+run already holds succeeds, so a resume runs the same call. **The lease outlives the lock.**
+`unlock` leaves it, because a `ready-to-merge` branch has not landed yet. Only two calls free
+it: `/merge`'s release after it lands `driver/$RUN_ID` (or the conductor's loop after
+`landed_sha`), and `release-tickets --abandon "$RUN_ID" [<ticket-id> ...]`.
 
 Create a run-specific **integration branch in its own worktree**. Never `git switch` the shared
 checkout for this: another run, or the user, may be working in it.
@@ -270,7 +397,8 @@ WORK="$HOME/LOCAL-DEV/$REPO-wt/driver-$RUN_ID"
 ```
 
 Now initialise the run — **once**, carrying its identity, so a resume never re-derives a path
-from the slug. `init` no-ops on a run-dir that already has state, so a second call adds nothing:
+from the slug. Pass every selected ticket, the dropped ones included. A second call adds only
+tickets missing from the state (and the run identity if absent), and keeps every recorded status:
 
 ```
 python3 <skill-dir>/driver_state.py init "$RUN_DIR" <ticket-id> [<ticket-id> ...] \
@@ -434,6 +562,12 @@ For each ticket whose blockers are all `merged` (never `in-progress`):
      --run-dir "$RUN_DIR" --ticket-id "<ticket-id>" --wait 1800 --require-mutation-check \
      --gate "scripts/ci-gate.sh --gate-only"
    ```
+
+   **Local markdown tracker: the record rides in with the code.** Before `land`, set the ticket
+   file's `status:` line on the ticket branch to the tracker's done value (from
+   `docs/agents/issue-tracker.md`; `done` when it names none) and commit it there. The landing
+   commit then carries the record onto `driver/$RUN_ID`, and it reaches the default branch with
+   the code. Never edit a ticket file in the shared checkout.
 
    **The gate.** Where the repo has `scripts/ci-gate.sh` (v9 or later), the default gate is
    `scripts/ci-gate.sh --gate-only`. It runs the repo's own gate line, checks the passed-tree
@@ -617,6 +751,10 @@ first means a failed write-back leaves tickets labelled `in-progress` with nowhe
   pending when the run stops: remove `in-progress`, restore `ready-for-agent`. A stale claim is
   worse than no claim: the next run reads it as live work and silently drops the ticket, and
   nothing ever picks it back up.
+- **Local markdown tracker:** a landed ticket needs no write-back, because its record came in the
+  landing commit, and its lease stays until the run lands. Unclaim every unlanded ticket with
+  `python3 <skill-dir>/driver_state.py release-tickets --repo . --abandon "$RUN_ID" <ticket-id> ...`.
+  Its ticket file is never touched.
 - Tickets `blocked` or `skipped`: update `ROADMAP.md` with a **keyed** entry (matched by ticket
   ID, updated in place if it already exists) noting the specific blocking reason — never a
   free-text append, so a resumed or re-run driver session doesn't duplicate roadmap entries.

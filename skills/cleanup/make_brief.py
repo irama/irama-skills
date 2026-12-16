@@ -196,7 +196,7 @@ def encode(p):
 
 
 def find_session(w, main, home, register_sessions):
-    """The session that entered the worktree: the conductor's cwd index first, then a bounded scan."""
+    """The session that entered the worktree: the warden's cwd index first, then a bounded scan."""
     for s in register_sessions:
         if s.get("cwd") and under(s["cwd"], w["path"]) and s.get("transcript"):
             return s["transcript"]
@@ -636,7 +636,7 @@ def push_costs(p):
 
 
 DEFS = [("Worktree", "a second working folder of a repo, on its own branch, where one thread builds without touching another's files"),
-        ("The conductor", "the shared work register every thread claims work in; the source for what is live and its status"),
+        ("The warden", "the shared work register every thread claims work in; the source for what is live and its status"),
         ("Local main", "the default branch on this machine; a merge lands work here and a push sends all of it to the remote"),
         ("Prune", "remove a worktree folder and its branch, refused while it holds uncommitted or unmerged work"),
         ("Driver run", "an unattended build that works through tickets, each in its own worktree, and lands them one at a time")]
@@ -776,7 +776,7 @@ What looks abandoned?
 
 {('# Finished' + chr(10) + chr(10) + 'Nothing here needs thought: one tick deletes them all.' + chr(10) + chr(10) + bulk_md(fin, results) + chr(10)) if fin else ''}# Running
 
-Nothing here needs you. Each row comes from the conductor's claim, or the reason cleanup saw it as live.
+Nothing here needs you. Each row comes from the warden's claim, or the reason cleanup saw it as live.
 
 ## Still working :: {plural(len(run), 'worktree')}, no action
 

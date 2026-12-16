@@ -16,13 +16,13 @@ A prototype round on 27 November 2026 (46 worktrees across 15 repos) proved the 
 - **Default branch:** `origin/HEAD`'s branch, else `main`, else `master`.
 - **On the remote:** the worktree's tip is an ancestor of `origin/<default>` after a fetch.
 - **Live session:** any one of these, for the worktree or any folder under it:
-  - a conductor session record whose pid is alive (`register.alive`) and whose transcript's most recent `cwd` field is under the worktree (a session that started in the parent repo and entered the worktree counts);
+  - a warden session record whose pid is alive (`register.alive`) and whose transcript's most recent `cwd` field is under the worktree (a session that started in the parent repo and entered the worktree counts);
   - any process whose working directory is under the worktree (`lsof`);
   - an Orca worktree row that is `isUnread`, `isPinned`, or has `lastActivityAt` in the last 30 minutes;
-  - a conductor claim on the repo in an open or held status (read the status names from `register.py`; the takeable statuses `incomplete` and `abandoned`, which include claims auto-released from dead threads, do NOT count). A claim carries no path, so a claim makes only the worktree its session record points at live.
+  - a warden claim on the repo in an open or held status (read the status names from `register.py`; the takeable statuses `incomplete` and `abandoned`, which include claims auto-released from dead threads, do NOT count). A claim carries no path, so a claim makes only the worktree its session record points at live.
 
   A thread waiting on an ask or a brief writes nothing for hours, which is why a transcript's age alone never decides liveness.
-- **Conductor:** the thread register, `skills/threads/assets/register.py` (`list`, `claim`, `sign-off`, `declines`).
+- **Warden:** the thread register, `skills/threads/assets/register.py` (`list`, `claim`, `sign-off`, `declines`).
 - **Driver run:** a `/driver` run, recorded in `<repo>/.scratch/driver-runs/<run-id>/state.json` and `journal.ndjson`, owned by `skills/driver/driver_state.py`. Ticket statuses are exactly `pending`, `in-progress`, `merged`, `blocked`, `skipped` (`VALID_STATUSES`). `state.json` keeps no per-ticket worktree or branch; its `_run` object holds `base`, `default_ref`, `integration_branch`, `run_dir`, `run_id`, `work`.
 - **Row:** one line of the brief that may carry a decision. A push row is per repo; every other row is per worktree.
 - **Recommendation:** the option pre-ticked on a row.
@@ -34,7 +34,7 @@ A prototype round on 27 November 2026 (46 worktrees across 15 repos) proved the 
 discover → classify → auto-prune → write rows → brief → wait for Save → apply → result round
 ```
 
-A run takes the conductor claim `cleanup:run` first and checks that the output says `claimed` (`cmd_claim` exits 0 with "not claiming" when the session has no identity record). If the claim is not held, or another live session holds it, the run stops and says why. Only one run happens at a time on a machine.
+A run takes the warden claim `cleanup:run` first and checks that the output says `claimed` (`cmd_claim` exits 0 with "not claiming" when the session has no identity record). If the claim is not held, or another live session holds it, the run stops and says why. Only one run happens at a time on a machine.
 
 Each run has its own id, `<YYYY-MM-DD-HHMM>`, used as the brief id and the run folder name, so last week's saved ticks never repaint this week's brief.
 
@@ -45,7 +45,7 @@ Each run has its own id, `<YYYY-MM-DD-HHMM>`, used as the brief id and the run f
 - **Roots:** the user's home folder. Skip: `~/Library` (this also keeps out the iCloud and Google Drive mounts), `~/.Trash`, `~/.claude/plugins` (plugin caches are git repos), any `node_modules`, `.next`, `.venv`, `venv`, `dist`, `build`, `.cache`, and every hidden folder except `~/.claude`. Depth cap 5 below the root. An optional private file `~/.claude/cleanup.json` (`{"exclude": [paths], "extra_roots": [paths]}`) adds excludes or roots. The skill ships no path of its own.
 - **Repos:** a folder holding a `.git` directory. Its worktrees come from `git worktree list --porcelain`, so a worktree outside the roots (an Orca workspace, a `*-wt/` folder) is still found through its main repo.
 - **Per worktree:** path, branch, tip, dirty files (count and names), untracked count, commits ahead of local `<default>` and of `origin/<default>`, whether the tip is on the remote, age of the last commit, creation time of the worktree folder (its `ctime`, used for age), creation point of the branch (first reflog entry, which may have expired after 90 days; then unknown), whether the branch's changes are already in `<default>` by patch (`git cherry`, so squash and rebase merges count as merged), detached or locked state, whether the path is nested inside another worktree or has worktrees nested inside it, whether Orca manages it (`orca worktree list --json`), and a `prunable` flag from git.
-- **Per repo:** local `<default>` ahead of `origin/<default>`: the full commit list (sha, subject, author date), and the conductor claims that name the repo.
+- **Per repo:** local `<default>` ahead of `origin/<default>`: the full commit list (sha, subject, author date), and the warden claims that name the repo.
 - Target: under 60 seconds on the owner's machine with about 50 worktrees.
 
 ### 2. Classify (script, no model)
@@ -59,7 +59,7 @@ Each run has its own id, `<YYYY-MM-DD-HHMM>`, used as the brief id and the run f
 4. **Only a branch that moved and then merged is finished.** A worktree is an auto-prune candidate only if it is clean, not detached, its branch has at least one commit of its own after its creation point, and its changes are on the remote (tip is an ancestor of `origin/<default>`, or `git cherry origin/<default>` shows no unmerged patch). A branch whose tip still equals its creation point "never moved": it is a brand-new thread, never auto-pruned. If it also has no live session, is clean, its creation point is on `<default>`, and its folder is older than 3 days, it is Abandoned with the recommendation Delete (no commits are lost). A creation point that is unknown (reflog expired) never yields a Delete recommendation.
 4a. **Detached worktrees** (not landing scratch) are Running when live, else Abandoned with no Delete option.
 5. **Merged locally but not pushed** (clean, tip in local `<default>`, not on the remote) goes to Ready to push and prune, under its repo's push row.
-6. **A push is decided per repo, never per worktree.** A repo whose local `<default>` is ahead of the remote gets one push row listing **every** commit the push would ship, with the threads each commit came from where the conductor or branch names say so.
+6. **A push is decided per repo, never per worktree.** A repo whose local `<default>` is ahead of the remote gets one push row listing **every** commit the push would ship, with the threads each commit came from where the warden or branch names say so.
 
 Everything else is **Abandoned**: dirty, or holding commits that are on no default branch, with no live session. A worktree that would be Abandoned only because its squash-merged patch is not an ancestor goes to auto-prune instead (rule 4's `git cherry` check), so it does not come back every week.
 
@@ -81,12 +81,12 @@ A failed prune moves the row to Abandoned with the error in its "Why it stopped"
 
 ### 4. Write rows
 
-- **Running** rows come from the conductor: the claim note, status and ETA. A template, no model.
+- **Running** rows come from the warden: the claim note, status and ETA. A template, no model.
 - **Pruned** rows: folder, repo, why it was safe. A template.
 - **Push rows:** what ships (every commit), what else is still running in that repo, and whether another thread already holds this push at `waiting-on-user`. A template plus the commit list.
 - **Abandoned rows** are written by one Sonnet subagent per row, in parallel batches. The subagent gets the worktree's diff against its merge base (capped at 400 lines; a longer diff is summarised by file and marked truncated), its commit log, any handoff file in the worktree or repo that names its branch, any closing note in `~/.claude/closings/` that names it, and a streamed excerpt of the session that entered it (the first user message and the last assistant message, each capped at 2,000 characters). It returns at most 8 lines: **Mission** (what the thread was for, in one plain sentence, folding in what the change does only when the mission alone does not say it), **Status** (one fixed keyword: `Finished -> Pushed`, `Finished -> Merged`, `Finished -> Committed`, `Partial -> Pushed`, `Partial -> Merged`, `Partial -> Committed`, `Abandoned changes` or `No work started`, then a short clause only if it adds something), **Why it stopped** (one short sentence), and a recommended option chosen from the table below. `make_brief.py` checks the keyword against that list; a missing or unknown keyword falls back to one read from the git facts. No commit SHAs or file paths in the row text unless the owner must act on one.
 
-Transcript reads stay cheap: `~/.claude/projects` holds about 19 GB. Liveness reads only transcripts modified in the last 30 minutes, tail first. The Abandoned-row excerpt finds its session through the conductor's session `cwd` index first, then scans only transcripts modified after the worktree folder was created.
+Transcript reads stay cheap: `~/.claude/projects` holds about 19 GB. Liveness reads only transcripts modified in the last 30 minutes, tail first. The Abandoned-row excerpt finds its session through the warden's session `cwd` index first, then scans only transcripts modified after the worktree folder was created.
 
 **Finished rows share one question.** A row whose recommendation is Delete, whose Delete loses no commit, which has no uncommitted or untracked file, and whose Status keyword is a `Finished -> ...` one or `No work started` joins the brief's first question, "Delete these finished worktrees?": one line per worktree (`repo / name - Status **keyword**: Mission: ... clause`) and one pre-ticked box. Every other Abandoned row is an edge case with its own question, in the order Thread mission, Status, Why it stopped. A collapsed diff appears only on an edge row where the owner judges code (a branch that could merge, or uncommitted files).
 
@@ -120,7 +120,7 @@ Rows run in this order: parks, deletes, merges, resumes, pushes now, then deferr
 Every push and merge runs with that repo's own folder as the working directory, so its `/push` or `/merge` claim is keyed to the right repo. A repo whose main checkout is not on `<default>` is skipped with a one-line reason.
 
 - **Push now:** before pushing, compare local `<default>`'s range with the commit list the row showed. If it is identical, run the `/push` skill's steps in that repo (migrations, production build, push, deploy confirmed by SHA). The returned brief counts as the owner invoking `/push` for that repo. If the range has changed, push nothing and post an Agent X ask listing the new range.
-- **Push when the running work lands:** start a `Monitor` that waits for the named running work (its conductor claims cleared, or its driver run's tickets all `merged`) with a 24-hour limit. When it lands, compare the new range with the approved one. If every extra commit is reachable from a branch or driver integration branch the row named as running work, push. Otherwise, or when the limit passes, post an Agent X ask listing the final range.
+- **Push when the running work lands:** start a `Monitor` that waits for the named running work (its warden claims cleared, or its driver run's tickets all `merged`) with a 24-hour limit. When it lands, compare the new range with the approved one. If every extra commit is reachable from a branch or driver integration branch the row named as running work, push. Otherwise, or when the limit passes, post an Agent X ask listing the final range.
 - **Hold:** nothing. The row appears again next run.
 - **Merge and push:** run `/merge`'s steps for that branch from its worktree (its own squash, gates and code review). `/merge` squashes the branch into a new commit, so record `<default>`'s tip before and after: the approved push range for that repo becomes the range the push row showed plus exactly the commits this merge landed. Then push as above.
 - **Park for 30 days:** write `{repo, path, branch, tip, until}` to `~/.claude/cleanup/parked.json`. Nothing on disk changes. A park ends early if the tip moves. When it expires, the row comes back in Abandoned marked "park expired".
@@ -163,7 +163,7 @@ The skill ships in irama-skills, which is public. No absolute `/Users/...` path,
 
 - No pushing, merging, deleting or thread-starting that the returned brief did not approve.
 - No auto-prune of anything dirty, unmerged, never-moved, driver-owned while its run is active, nested inside a Running worktree, or with a live session.
-- No editing of other threads' conductor claims, beyond reading them.
+- No editing of other threads' warden claims, beyond reading them.
 - No closing notes for pruned threads. A pruned thread's own closing note, if it wrote one, stays.
 - No cross-machine discovery. One machine per run.
 - No GUI beyond the brief. No dashboard.

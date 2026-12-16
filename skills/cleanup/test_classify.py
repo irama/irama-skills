@@ -196,9 +196,9 @@ def main():
     check("review: 2-commit squash merge is Pruned by tree equivalence",
           W[sq2]["group"] == "Pruned" and W[sq2]["unmerged_patches"] == 2 and W[sq2]["content_in_default"],
           (W[sq2]["group"], W[sq2]["reason"], W[sq2]["unmerged_patches"]))
-    check("review: unreadable conductor register blocks a prune",
+    check("review: unreadable warden register blocks a prune",
           run(sessions=None)[1][done]["group"] == "Abandoned"
-          and "conductor register unavailable" in run(sessions=None)[1][done]["reason"])
+          and "warden register unavailable" in run(sessions=None)[1][done]["reason"])
     check("review: Orca unavailable blocks a prune",
           run(orca_ok=False)[1][done]["group"] == "Abandoned"
           and "Orca unavailable" in run(orca_ok=False)[1][done]["reason"])

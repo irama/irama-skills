@@ -7,7 +7,7 @@ description: Find every git worktree on this machine, sort it into Running, Prun
 
 **This build auto-prunes, then applies the returned brief (park, delete, hold, push, merge, resume).**
 
-`<skill-dir>` is the folder this skill loaded from. `REG` is the conductor script, `<skill-dir>/../threads/assets/register.py`.
+`<skill-dir>` is the folder this skill loaded from. `REG` is the warden script, `<skill-dir>/../threads/assets/register.py`.
 
 ## `/cleanup`
 
@@ -40,7 +40,7 @@ Run `python3 <skill-dir>/schedule.py schedule` and report its one line (the auto
 
 `brief-id: cleanup-<run-id>`, so last week's ticks never repaint this week's brief, and every row key carries the tip SHA (`wt-<repo>-<name>-<sha7>`, `push-<repo>-<sha7>`).
 
-Answers block (the four group counts), the verdict line (what sending it back untouched approves), then **Finished** (Q1, one question for every finished or never-started worktree whose Delete loses nothing: one line each, `repo / name - Status **keyword**: Mission: ...`, one box), **Running** (table from the conductor's claims), **Pruned** (table of what was actually removed, naming each Orca card closed), **Ready to push** (one question per repo listing every commit by subject), **Looks abandoned** (edge cases only, one question each: Thread mission, Status keyword, Why it stopped, what each road costs, and the diff only where there is code to judge). No SHAs or paths in row text unless the owner must act on one.
+Answers block (the four group counts), the verdict line (what sending it back untouched approves), then **Finished** (Q1, one question for every finished or never-started worktree whose Delete loses nothing: one line each, `repo / name - Status **keyword**: Mission: ...`, one box), **Running** (table from the warden's claims), **Pruned** (table of what was actually removed, naming each Orca card closed), **Ready to push** (one question per repo listing every commit by subject), **Looks abandoned** (edge cases only, one question each: Thread mission, Status keyword, Why it stopped, what each road costs, and the diff only where there is code to judge). No SHAs or paths in row text unless the owner must act on one.
 
 Each decision row is a tick-box group pre-ticked by pre-filling its hidden `textarea[data-note]` with the recommendation; a hand-written `checked` is ignored by the runtime. An emptied group exports `none` (peakstate-brief runtime), which means "do nothing this run".
 
@@ -55,4 +55,4 @@ Run `python3 <skill-dir>/discover.py --discover-only --report`. It lists each gr
 
 ## Discovery, in short
 
-Liveness (a conductor session whose transcript's latest `cwd` is inside, a process working directory inside, Orca activity, an open or held claim) blocks every prune; transcripts are read by a bounded tail seek, never loaded. `discover.py` skips `~/Library`, `~/.Trash`, `~/.claude/plugins`, `node_modules`, `.next`, venvs, `dist`, `build`, `.cache` and hidden folders other than `~/.claude`, with a depth cap of 5. An optional private `~/.claude/cleanup.json` adds `{"exclude": [...], "extra_roots": [...]}`. Worktrees outside the walk are found through `git worktree list --porcelain` of their main repo.
+Liveness (a warden session whose transcript's latest `cwd` is inside, a process working directory inside, Orca activity, an open or held claim) blocks every prune; transcripts are read by a bounded tail seek, never loaded. `discover.py` skips `~/Library`, `~/.Trash`, `~/.claude/plugins`, `node_modules`, `.next`, venvs, `dist`, `build`, `.cache` and hidden folders other than `~/.claude`, with a depth cap of 5. An optional private `~/.claude/cleanup.json` adds `{"exclude": [...], "extra_roots": [...]}`. Worktrees outside the walk are found through `git worktree list --porcelain` of their main repo.

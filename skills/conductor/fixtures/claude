@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Stub `claude` for the loop fixtures (test_loop.py). No model: it plays each headless session
+against a throwaway repo, through the attempt's real git guard.
+
+  -p "/driver --background <run-dir>"   builds each ticket on a ticket branch, merges it onto
+                                        driver/<run-id> in the run worktree, then runs the real
+                                        `driver_state.py finish`
+  -p "/merge" (cwd = run worktree)      squashes driver/<run-id>, rebases it on the default
+                                        branch, fast-forwards the main checkout, records a review
+  -p "/conductor --event <packet>"      writes one decision through programme.py
+  -p "/conductor --close-out <packet>"  decides close-out-done
+
+Behaviour per run comes from the JSON file $STUB_SCENARIO:
+  {"runs": {"<run-id>": {"sleep": {"<ticket>": seconds}, "needs": "text", "findings": ["text"],
+                         "land": "ok | red | no-review"}},
+   "decide": {"<event kind>": "resume | retry-land | block | leftover | abandon-leases | none"}}
+A ticket sleeps only on its first build (a marker file in $STUB_DIR), so a resumed run does not.
+Every session appends one JSON line to $STUB_DIR/sessions.ndjson; every ticket build to builds.ndjson.
+Git always goes through the attempt's shim; the hook wrappers only with STUB_FULL_GUARD=1.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+DRIVER = ASSETS.parent.parent / "driver" / "driver_state.py"
+STUB = Path(os.environ["STUB_DIR"])
+SCEN = json.loads(Path(os.environ["STUB_SCENARIO"]).read_text()) if os.environ.get("STUB_SCENARIO") else {}
+PROG, AID = os.environ.get("CONDUCTOR_PROGRAMME"), os.environ.get("CONDUCTOR_ATTEMPT_ID")
+
+
+def git(cwd, *a):
+    # The guard's shim always runs. Its hook wrappers cost about 1 s a commit, so they run only
+    # with STUB_FULL_GUARD=1 (one fixture keeps them; test_attempt.py proves the hooks).
+    fast = [] if os.environ.get("STUB_FULL_GUARD") else ["-c", f"core.hooksPath={STUB / 'nohooks'}"]
+    return subprocess.run(["git", *fast, "-C", str(cwd), *a], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def note(name, rec):
+    with open(STUB / name, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def programme():
+    return json.loads((Path(os.environ["CONDUCTOR_STATE_DIR"]) / PROG / "programme.json").read_text())
+
+
+def save(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, indent=2))
+    os.replace(tmp, path)
+
+
+def run_session(rd):
+    rd = Path(rd)
+    pr = json.loads((rd / "programme-run.json").read_text())
+    run, repo, rid = pr["run"], pr["repo"], rd.name
+    cfg = SCEN.get("runs", {}).get(run, {})
+    default = os.environ["CONDUCTOR_DEFAULT_BRANCH"]
+    sp = rd / "state.json"
+    if not sp.exists():
+        work = Path(os.environ["HOME"]) / "wt" / f"driver-{rid}"
+        work.parent.mkdir(parents=True, exist_ok=True)
+        git(repo, "worktree", "add", "-q", "-b", f"driver/{rid}", str(work), default)
+        st = {t: {"status": "pending", "commit": None} for t in pr["tickets"]}
+        st["_run"] = {"run_id": rid, "run_dir": str(rd), "work": str(work),
+                      "integration_branch": f"driver/{rid}", "default_ref": default}
+        save(sp, st)
+    st = json.loads(sp.read_text())
+    work = st["_run"]["work"]
+    for t in pr["tickets"]:
+        if st[t]["status"] == "merged":
+            continue
+        secs = cfg.get("sleep", {}).get(t)
+        mark = STUB / f"slept-{run}-{t}"
+        if secs and not mark.exists():
+            mark.touch()
+            time.sleep(secs)
+        branch, wt = f"t{t}-{rid}", str(Path(work).parent / f"t{t}-{rid}")
+        if not Path(wt).exists():
+            git(work, "worktree", "add", "-q", "-b", branch, wt, f"driver/{rid}")
+        st[t].update(worktree=wt, branch=branch)
+        save(sp, st)
+        Path(wt, f"{run}-{t}.txt").write_text(f"{run} ticket {t}\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", f"feat: {run} ticket {t}")
+        git(work, "merge", "-q", "--no-ff", "-m", f"merge {branch}", branch)
+        st[t].update(status="merged", commit=git(work, "rev-parse", "HEAD"))
+        save(sp, st)
+        note("builds.ndjson", {"run": run, "ticket": t, "attempt": AID})
+    with open(rd / "journal.ndjson", "a") as j:
+        for f in cfg.get("findings", []):
+            j.write(json.dumps({"phase": "finding", "ticket_id": pr["tickets"][0], "note": f, "attempt": AID}) + "\n")
+        if cfg.get("needs"):
+            j.write(json.dumps({"phase": "needs", "ticket_id": pr["tickets"][0], "note": cfg["needs"],
+                                "attempt": AID}) + "\n")
+    subprocess.run([sys.executable, str(DRIVER), "finish", str(rd)], check=True, capture_output=True)
+    return 0
+
+
+def land_session():
+    a = programme()["attempts"][AID]
+    r = next(x for x in programme()["runs"] if x["id"] == a["run"])
+    how = SCEN.get("runs", {}).get(r["id"], {}).get("land", "ok")
+    if how == "red":
+        print("stub /merge: land gate red")
+        return 1
+    work, default, branch = os.getcwd(), a["default_branch"], r["branch"]
+    base = git(r["repo"], "rev-parse", default)
+    print(f"land base {base}")
+    git(work, "reset", "--soft", git(work, "merge-base", "HEAD", default))
+    git(work, "commit", "-q", "-m", f"squash {branch}")
+    git(work, "rebase", "-q", default)
+    git(r["repo"], "merge", "-q", "--ff-only", branch)
+    if how != "no-review":
+        subprocess.run([sys.executable, str(ASSETS / "attempt.py"), "review", PROG, AID,
+                        "--reviewer", "stub", "--verdict", "pass"], check=True, capture_output=True)
+    return 0
+
+
+def event_session(packet):
+    pk = json.loads(Path(packet).read_text())
+    e = pk["event"]
+    d = SCEN.get("decide", {}).get(e["kind"]) or {"stall": "resume", "land-failed": "block", "needs": "block",
+                                                  "needs-judgement": "leftover"}.get(e["kind"], "none")
+    if d == "none":
+        return 0
+    args = [d]
+    if d == "block":
+        args.append(f"stub: {e['kind']}")
+    elif d == "leftover":
+        args += [e.get("detail") or "leftover", "--to", "closing"]
+    elif d == "abandon-leases":
+        args.append(e["run"])
+    subprocess.run([sys.executable, str(ASSETS / "programme.py"), "decide", PROG, str(e["id"]), *args],
+                   check=True, capture_output=True)
+    return 0
+
+
+def close_out_session():
+    eid = programme()["attempts"][AID]["event"]
+    subprocess.run([sys.executable, str(ASSETS / "programme.py"), "decide", PROG, str(eid), "close-out-done"],
+                   check=True, capture_output=True)
+    return 0
+
+
+def main(argv):
+    prompt = argv[argv.index("-p") + 1]
+    note("sessions.ndjson", {"prompt": prompt.split()[0] + (" " + prompt.split()[1] if " " in prompt else ""),
+                             "attempt": AID, "kind": os.environ.get("CONDUCTOR_ATTEMPT_KIND")})
+    words = prompt.split()
+    if words[0] == "/driver":
+        return run_session(words[-1])
+    if words[0] == "/merge":
+        return land_session()
+    if words[:2] == ["/conductor", "--event"]:
+        return event_session(words[2])
+    if words[:2] == ["/conductor", "--close-out"]:
+        return close_out_session()
+    print(f"stub claude: unknown prompt {prompt!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

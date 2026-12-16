@@ -339,7 +339,7 @@ sys.exit(0 if d.get("ship_preapproved") and d.get("runs") else 1)
         || log "JOB-$id could not post the watchdog comment"
     fi
     if [ -n "$ship" ]; then
-      "${J[@]}" comment "$id" --kind event --body "Ship run stopped after $mins minutes, possibly mid-ship. Check in $run_dir: local main against origin (a merge may be unpushed), whether a migration was applied without the deploy, and the conductor merge and push claims (/threads)." >>"$LOG" 2>&1 || true
+      "${J[@]}" comment "$id" --kind event --body "Ship run stopped after $mins minutes, possibly mid-ship. Check in $run_dir: local main against origin (a merge may be unpushed), whether a migration was applied without the deploy, and the warden merge and push claims (/threads)." >>"$LOG" 2>&1 || true
     fi
     log "JOB-$id stopped after $mins minutes"
     notify "JOB-$id stopped after $mins minutes: $title"

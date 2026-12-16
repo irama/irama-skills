@@ -8,6 +8,7 @@ app-walkthrough
 ci
 cleanup
 commit
+conductor
 demoman
 draft-eval
 driver
@@ -25,6 +26,7 @@ skilltastic
 sourced
 telegram
 threads
+to-conductor
 to-driver
 trello
 verify-ui

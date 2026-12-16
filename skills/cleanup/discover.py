@@ -237,7 +237,7 @@ def load_orca(args):
 
 
 def load_claims(home):
-    """Conductor claims by thread; returns a function matching them to a repo (best effort)."""
+    """Warden claims by thread; returns a function matching them to a repo (best effort)."""
     reg = home / ".claude" / "skills" / "threads" / "assets" / "register.py"
     threads = []
     try:
@@ -305,7 +305,7 @@ def latest_cwd(transcript):
 
 
 def load_sessions(home):
-    """Alive conductor sessions: where each one is now, and which open claims it holds."""
+    """Alive warden sessions: where each one is now, and which open claims it holds."""
     path = home / ".claude" / "skills" / "threads" / "assets" / "register.py"
     try:
         spec = importlib.util.spec_from_file_location("cleanup_register", path)
@@ -484,7 +484,7 @@ def classify_one(repo, w, ctx, by_path, runs):
     if ctx["proc_cwds"] is None:
         blockers.append("process check unavailable")
     if ctx["sessions"] is None:
-        blockers.append("conductor register unavailable")
+        blockers.append("warden register unavailable")
     if not ctx["orca_ok"]:
         blockers.append("Orca unavailable")
     if repo["fetch_failed"]:

@@ -44,7 +44,7 @@ Then include each verb only if it has work to do:
 
 ## Running the verbs
 
-Invoke each applicable skill and follow it in full — `/flush` is a conductor, not a reimplementation. Do not inline a shortcut version of any verb; their gates exist for a reason.
+Invoke each applicable skill and follow it in full — `/flush` orchestrates the other verbs and reimplements none of them. Do not inline a shortcut version of any verb; their gates exist for a reason.
 
 Order is fixed and non-negotiable: **commit → merge → push → prune**. Each step's output is the next step's input, and `/push` must run against a `main` that already has the branches merged into it.
 

@@ -17,7 +17,7 @@ Dev folders grow because finished threads leave their worktrees behind. Four cau
 - **Removal queue:** `~/.claude/cleanup/pending-removals.jsonl`, one JSON object per line.
 - **Drain:** the script that reads the removal queue and removes the entries that are safe now.
 - **Quiet:** Orca shows no running agent for the worktree (`orca agent list`, filtered to the worktree), and the queued session's own transcript (found by `session_id`, never by scanning) was last written 15 or more minutes ago. A Claude process with its working directory inside does not by itself mean busy: Orca keeps one alive for every open chat, idle or not.
-- **Conductor:** the thread register, `skills/threads/assets/register.py`.
+- **Warden:** the thread register, `skills/threads/assets/register.py`.
 - **Never moved:** the branch tip equals its creation point (as `discover.py` computes it, `commits_since_creation == 0`).
 
 ## The build, by area
@@ -84,7 +84,7 @@ A new script step in the weekly run, results shown in the brief:
 Two tickets, in this order:
 
 - **G1, readers first.** Every reader that finds a session by id or by glob learns `.jsonl.gz`: kb (`xagent/kb/sessions.py`: `find_jsonl_files`, reading, and `_session_id_from_path`, which must strip both suffixes), `register.py` `transcript_of`, `skills/jobs/assets/poll.sh` (about lines 270 and 655), `jobs.py` (about line 468), and `make_brief.find_session` (about line 189). kb keeps a byte-offset watermark per file and `_forget_deleted_files` drops rows of a deleted file, so when `x.jsonl` disappears and `x.jsonl.gz` appears, kb moves the rows and watermark to the new path instead of forgetting and re-ingesting. kb's "open the original" pointer for a compressed file prints a command that shows the line (`gzip -dc <path> | sed -n '<n>p'`). Run one kb ingest after G1 lands.
-- **G2, the monthly job** (launchd, 1st of each month, installed like the drain): `pnpm store prune`, `uv cache prune`, then gzip every `~/.claude/projects/**/*.jsonl` older than 30 days, except: a session any live process holds open (`lsof`), a session named by a live conductor claim, a parked worktree, or an open job card. Write `x.jsonl.gz`, verify it decompresses to identical bytes, then delete `x.jsonl`. Log bytes saved. `pnpm store prune` removed 6.25 GB on 10 December and the next installs download more; that is expected.
+- **G2, the monthly job** (launchd, 1st of each month, installed like the drain): `pnpm store prune`, `uv cache prune`, then gzip every `~/.claude/projects/**/*.jsonl` older than 30 days, except: a session any live process holds open (`lsof`), a session named by a live warden claim, a parked worktree, or an open job card. Write `x.jsonl.gz`, verify it decompresses to identical bytes, then delete `x.jsonl`. Log bytes saved. `pnpm store prune` removed 6.25 GB on 10 December and the next installs download more; that is expected.
 
 ### H. WIP board (Status app)
 

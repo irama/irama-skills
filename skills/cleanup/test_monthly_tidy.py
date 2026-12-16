@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as t:
     check("dry run lists only the free old file", names == {"s-plain.jsonl"}, names)
     why = {Path(f).parent.name + "/" + Path(f).name: w for f, w in r["skipped"]}
     check("held, claimed, parked (slug and cwd), job sessions are skipped",
-          {w for _, w in r["skipped"]} == {"held open", "conductor claim", "open job card", "parked worktree"} and len(r["skipped"]) == 6, r["skipped"])
+          {w for _, w in r["skipped"]} == {"held open", "warden claim", "open job card", "parked worktree"} and len(r["skipped"]) == 6, r["skipped"])
     check("dry run changes nothing", plain.exists() and not Path(str(plain) + ".gz").exists())
     check("dry run reports the size", r["would_compress_bytes"] == plain.stat().st_size)
 

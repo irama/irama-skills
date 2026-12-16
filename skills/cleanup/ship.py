@@ -50,7 +50,7 @@ def parse_marker(text):
 def sh(cmd, cwd, timeout=RUN_TIMEOUT):
     """Run cmd in its own process group; on timeout kill the whole group. Returns (rc, tail of output)."""
     try:
-        # The headless session must get its own conductor identity, never this cleanup thread's (an inherited id made
+        # The headless session must get its own warden identity, never this cleanup thread's (an inherited id made
         # its /push see the cleanup thread's claim as its own, or refuse on it).
         env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")}
         p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
