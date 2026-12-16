@@ -30,6 +30,15 @@ an answer. A listener that dies sooner is retried, 3 tries in all, then the gate
 raises a `gate-expired` event, decided by the loop itself, and the gate is delivered again; the
 third expiry fails the gate the same way. CONDUCTOR_BRIEF_DELIVER overrides the tool's path.
 
+Runtime asks: planning answers every question it can, so a programme plans no gates. A decision
+that comes up during a run and that the run is not confident to take is written by the run as a
+built brief at `<run-dir>/asks/<ticket-id>.html`; the run blocks that ticket and finishes the
+rest. Each tick turns every new ask brief into an attended gate `before` its run, delivered at once
+like any gate. A run that finishes blocked while it has an unconsumed ask goes back to `waiting`
+(no `needs` event), so it resumes as soon as every ask is answered; the resume attempt consumes
+the answers. A run's confident calls come back as findings starting `DECIDED:`, which the closing
+brief lists under "Decided without you".
+
 Usage: loop.py [--root DIR]          one tick (the loop lock held -> exit 0 at once)
        loop.py report <programme>    the counter-metric and session counts, as JSON
 """
@@ -128,6 +137,9 @@ def op_start_run(p, a):
     for x in p.get("leftovers", []):  # programme-run.json carries them to this run
         if x.get("to") == r["id"] and not x.get("consumed"):
             x["consumed"] = a["attempt"]["id"]
+    for g in open_asks(p, r["id"]):  # this attempt reads the answers beside each ask brief
+        if g["status"] == "answered":
+            g["consumed"] = a["attempt"]["id"]
     return A.op_attempt_new(p, {"attempt": a["attempt"]})
 
 
@@ -275,7 +287,37 @@ def op_gate(p, a):
     return p
 
 
-P.OPS.update({"loop-gate-deliver": op_gate_deliver, "loop-gate": op_gate})
+def ask_gate_id(run_id, stem):
+    return "ask-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{run_id}-{stem}")
+
+
+def op_ask(p, a):
+    """Add one runtime ask as an attended gate before its run. Idempotent by gate id."""
+    _still_running(p)
+    r = P._run(p, a["run"])
+    gid = ask_gate_id(r["id"], a["ticket"])
+    if any(g["id"] == gid for g in p["gates"]):
+        return p
+    if any(x["id"] == gid for x in p["runs"]):
+        raise P.Refused(f"ask gate id {gid} clashes with a run id")
+    p["gates"].append({"id": gid, "after": [], "before": [r["id"]], "brief": a["brief"], "attended": True,
+                       "runtime": True, "ticket": a["ticket"], "raised_at": a["now"],
+                       "status": "waiting", "tries": 0})
+    return p
+
+
+def open_asks(p, rid):
+    """Runtime asks a run still has to resume on: not yet consumed by a later attempt, not failed."""
+    return [g for g in p.get("gates", []) if g.get("runtime") and rid in g["before"]
+            and not g.get("consumed") and g["status"] != "failed"]
+
+
+def failed_asks(p, rid):
+    return [g for g in p.get("gates", []) if g.get("runtime") and rid in g["before"]
+            and not g.get("consumed") and g["status"] == "failed"]
+
+
+P.OPS.update({"loop-gate-deliver": op_gate_deliver, "loop-gate": op_gate, "loop-ask": op_ask})
 P.OPS.update({"loop-start-run": op_start_run, "loop-start-land": op_start_land,
               "loop-start-event": op_start_event, "loop-settle": op_settle,
               "loop-cleaned": op_cleaned, "loop-leases-released": op_leases_released, "loop-close-out": op_close_out, "loop-announce": op_announce})
@@ -399,6 +441,39 @@ def finding_needs_judgement(text):
     return "needs-judgement" in (text or "")
 
 
+DECIDED = "DECIDED:"
+
+
+def is_decision(text):
+    return (text or "").lstrip().startswith(DECIDED)
+
+
+ASK_SETTLE_S = 5  # an ask brief younger than this may still be being written
+
+
+def discover_asks(pid, p, root, now=None):
+    t = time.time() if now is None else now
+    for r in p["runs"]:
+        if not r.get("run_dir") or r["status"] not in ("running", "waiting"):
+            continue
+        d = Path(r["run_dir"]) / "asks"
+        # once the run's attempt has ended its files are final: register them now, before settle
+        ended = not any(a.get("run") == r["id"] and a["kind"] == "run" and not _ended(a)
+                        for a in p.get("attempts", {}).values())
+        for html in sorted(d.glob("*.html")) if d.is_dir() else []:
+            if ask_gate_id(r["id"], html.stem) in {g["id"] for g in p["gates"]}:
+                continue
+            try:
+                if not ended and t - html.stat().st_mtime < ASK_SETTLE_S:
+                    continue
+                p = P.transact(pid, "loop-ask", {"run": r["id"], "ticket": html.stem, "brief": str(html),
+                                                 "now": t}, root)
+                log(f"{pid}: {r['id']}: ask {html.stem} raised for the owner")
+            except (OSError, P.Refused) as e:
+                log(f"{pid}: {r['id']}: ask {html.stem}: {e}")
+    return p
+
+
 def settle(pid, p, root):
     for a in list(p.get("attempts", {}).values()):
         if not _ended(a) or a.get("settled"):
@@ -411,16 +486,26 @@ def settle(pid, p, root):
             if never_started:
                 args["run_status"] = "waiting"  # the loop died before the supervisor: start it again
             elif fin and fin.get("attempt") == a["id"]:
-                plain = [f for f in fin.get("findings") or [] if not finding_needs_judgement(f.get("text"))]
+                decided = [f for f in fin.get("findings") or [] if is_decision(f.get("text"))]
+                plain = [f for f in fin.get("findings") or [] if not finding_needs_judgement(f.get("text"))
+                         and not is_decision(f.get("text"))]
                 judge = [f for f in fin.get("findings") or [] if finding_needs_judgement(f.get("text"))]
                 args["leftovers"] = [{"text": f"{f.get('ticket')}: {f.get('text')}", "to": "closing",
                                       "run": r["id"], "source": "finding"} for f in plain]
+                args["leftovers"] += [{"text": f"{f.get('ticket')}: {f.get('text')[len(DECIDED):].strip()}",
+                                       "to": "closing", "run": r["id"], "source": "decision"} for f in decided]
                 args["events"] = [{"kind": "needs-judgement", "run": r["id"],
                                    "detail": f"{f.get('ticket')}: {f.get('text')}"} for f in judge]
                 args["run_fields"] = {"branch": fin.get("branch"), "finish": fin.get("status"),
                                       "finished_tip": fin.get("tip")}
                 if fin.get("status") == "ready-to-merge":
                     args["run_status"] = "finished"
+                elif failed_asks(p, r["id"]):  # the owner could not be reached: block, no exception attempt
+                    args["run_status"] = "blocked"
+                    args["run_fields"]["blocked_reason"] = "ask " + ", ".join(
+                        f"{g['id']} failed: {g.get('failed_reason')}" for g in failed_asks(p, r["id"]))
+                elif open_asks(p, r["id"]):  # waits on the owner's answer, then resumes; not an exception
+                    args["run_status"] = "waiting"
                 else:
                     detail = fin.get("needs") or "blocked tickets: " + ", ".join(fin.get("blocked_tickets") or [])
                     args["events"].append({"kind": "needs", "run": r["id"], "detail": detail})
@@ -975,6 +1060,7 @@ def step(pid, root=None, now=None):
     if p["status"] != "running":
         return
     A.sweep(pid, root, now)
+    discover_asks(pid, P.open_programme(pid, root), root)  # before settle: an ask written just before finish counts
     settle(pid, P.open_programme(pid, root), root)
     p = P.open_programme(pid, root)
     for r in p["runs"]:  # cleanup after the landed_sha write; a crash before it is redone here

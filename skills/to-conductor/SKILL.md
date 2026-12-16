@@ -9,7 +9,12 @@ disable-model-invocation: false
 
 The phase chain from `~/.claude/CLAUDE.md` § "How I work — phases", compressed into one verb:
 
-    assess → /grill-with-docs → write-up → adversarial review → /to-tickets → sequence → /merge all → the /conductor command
+    assess → (/wayfinder) → /grill-with-docs → spikes, mock-ups and prototypes → grill on what they showed
+      → write-up → adversarial review → /to-tickets → sequence → /merge all → the /conductor command
+
+**Everything that can be decided is decided here, before the programme starts.** The owner starts
+/conductor and walks away; the programme then runs to the end without waiting for him, except for a
+decision that genuinely could not be foreseen ("Decisions during the run", below).
 
 It ends by **handing back** the `/conductor <programme-id>` invocation. It does **not** run it — a
 programme is expensive and user-triggered, and that boundary is the point. `/to-driver` is the same
@@ -23,16 +28,34 @@ question in chat. Every input the owner must give (scope calls, taste, budget, a
 can answer) goes into the step 2 brief, together with the assessment from step 1. After that brief,
 the next thing the owner sees is the approval turn with the command.
 
-Work that cannot be ticketed yet still goes into the same programme, as runs (step 7, "Work with no
-tickets yet"):
+Work that looks unready is made ready here, not inside the programme:
 
-- **Decided but not specced** (a handoff carries the owner's decisions): a **plan run** writes the
-  spec, ADR, plan review and tickets into a tracked folder, then a **build run** builds that folder.
-- **Needs the owner's taste mid-way** (a design round, a research leg the owner must react to): an
-  **explore run** builds the prototypes and a gate brief, a **gate** delivers that brief, and the
-  run after the gate reads the answers.
+- **Decided but not specced:** write the spec, ADR, plan review and tickets now, in steps 3 to 6.
+- **Needs the owner's taste** (a design choice, a layout, a research leg he must react to): build the
+  spikes, mock-ups and prototypes now, in this planning thread, and put them in a grill brief
+  (step 2b). He reacts while he is here, so no run ever waits on his taste.
+- **Depends on code an earlier run builds** (the shape of Phase 2 depends on what Phase 1 turns out to
+  be): end the programme at that run. Hand back the later phases as a handoff for a new
+  `/to-conductor` once it lands, and say so in the approval turn. A **plan run** (a run that writes
+  the spec and tickets for a later build run) is allowed only here, when the design can be settled
+  by the code alone and needs no answer from the owner; say why in one line.
 
-Only a question that cannot be asked yet (it depends on what a run will find) waits for a gate.
+**A programme plans no human gates.** The gate mechanism stays for asks raised during a run.
+
+## Decisions during the run
+
+A decision nobody could foresee is taken by the run under the driver's confidence rule
+(`skills/driver/SKILL.md`, "Decisions during a run"):
+
+- **Confident** (inside the spec and ADRs, undone by a follow-up run, no money, credential, account
+  or publishing, not a close call with high stakes): the run decides, records it, and the closing
+  brief lists it under "Decided without you".
+- **Not confident:** the run writes a short ask brief, blocks only that ticket, and finishes
+  everything else. The loop sends the brief to Agent X straight away; the run resumes from the
+  answer. Dependent runs wait; independent runs go on.
+
+Write tickets so the second case is rare: every trap, choice and acceptance item the planning
+settled goes into the ticket (step 6), so a worker never has to guess what the owner wanted.
 
 ## Explore before you coalesce — three optional front doors
 
@@ -48,8 +71,8 @@ on an unproven design:
 - **`/impeccable`** — there is a UI surface. Shape the interface before the prototype, so the
   prototype tests a considered design rather than the first one that occurred to you.
 
-These are exploration, not gates: pick at most the ones that apply, say which and why in one
-line, and skip all three when the design is already settled.
+These run here, in planning, whenever they apply: say which and why in one line, and skip all three
+only when the design is already settled. Their results go into the step 2b brief.
 
 ## This is a planner that stops at gates, not a fire-and-forget
 
@@ -127,8 +150,9 @@ fewer, otherwise `peakstate-brief`), never one at a time in chat. Each question 
 recommended answer. Look up every fact in the repo rather than asking. Ask every question the owner
 can answer now in this one brief, including the ones whose answer the programme only needs later,
 and including whether to skip the ticket-breakdown review of plan runs. A follow-up round is allowed
-only for a question that an earlier answer created; a question that depends on what a run will
-find goes into that run's gate brief, not into a second planning round.
+for a question that an earlier answer created, and for **step 2b**: once the spikes, mock-ups and
+prototypes exist, a second brief asks the owner to react to them (each with a recommended answer and
+the screenshots or links inline). That second round replaces every mid-programme gate.
 
 Track decisions as they land; do **not** write files mid-interview. Batch the writing into step 3
 so the docs are coherent rather than a churn of half-decisions.
@@ -216,23 +240,14 @@ result and still recommends the option the disclosure undercuts.
 A **programme** is the set of `/driver` runs this plan needs, with the order they wait on each
 other and the order they land. Build it from the published tickets, never from memory.
 
-- **Group** tickets into runs: one run per repo and per natural slice. A single run with no
-  human gate is a valid programme (it runs in one thread).
+- **Group** tickets into runs: one run per repo and per natural slice. A single run is a valid
+  programme (it runs in one thread).
 - **`depends_on`**: a run waits for another when they share files, when either adds a
   migration, or when the handoffs or tickets state an order. Give the reason in one line each.
 - **`touches`**: the files and migrations each run edits. It is advisory (logged and shown,
   never enforced) and it feeds the dependency check above.
-- **Human gates**: place a gate where a person must decide mid-programme. A gate has an
-  `id`, the runs it is `after` and `before`, and a `brief` that is an **absolute path** to the
-  brief file ending `.html`. **Build each gate's brief now** (`peakstate-brief`) and confirm the
-  built `.html` exists before `init`. Then copy it to a durable home outside any worktree,
-  `~/.claude/state/programmes/<programme-id>/gates/<gate-id>.html` (create the folder), and
-  record that copy's absolute path as `brief`: a planning worktree is removed after `/merge`,
-  and a gate whose brief has gone can never be delivered. The validator refuses a relative path
-  or a non-`.html` one. **Exception: a gate whose brief an `after` run builds** (an explore run's
-  mockups). Record the same durable path, and the run's last ticket builds the brief there. The
-  loop delivers it only after that run lands; a missing file fails the gate and blocks the runs
-  it guards, which the closing brief names.
+- **Human gates: none.** Questions were settled in steps 2 and 2b; a decision found during a run goes
+  through the driver's confidence rule. Leave `gates` empty. (The field remains for old programmes.)
 - **Work with no tickets yet** (see "One brief in, one command out"):
   - A **plan run** has one ticket: a markdown file you write now, holding the handoff path, the
     decisions from the step 2 brief, and the instruction to write the spec and ADR, run
@@ -243,11 +258,7 @@ other and the order they land. Build it from the published tickets, never from m
   - The **build run** that follows lists that folder as its one `tickets` entry and `depends_on`
     the plan run. The loop reads the folder's `*.md` files, sorted, when the build run starts;
     an empty folder raises a `needs` event and the run does not start.
-  - An **explore run** has ticket files for the prototypes and the research, and a last ticket that
-    builds the gate brief at the gate's durable path. The run after the gate gets a ticket that
-    reads `<gate-id>.responses.json` beside that brief first, then works from the answers (often a
-    plan run, then a build run).
-  - Plan, explore and build tickets that you write now are markdown files in the repo, committed
+  - Plan and build tickets that you write now are markdown files in the repo, committed
     and merged in step 8, so a run starting from the default branch has them.
 - **`land_order`**: every run exactly once, each after its dependencies.
 - Write the plan as `plan.json` (`label`, `runs` with `id`, `repo` (the **absolute path of the main checkout**; the validator
@@ -314,8 +325,8 @@ programme (`label` in the plan), and show the runs and their tickets beside it:
 - `/conductor <programme-id>` runs from any folder: the programme file records each run's repo.
 - **Code in two or more repos: one programme, one command, pasted once.** Name each repo's
   folder and its tickets, the order, any wait (another run holding some of the tickets), and
-  that independent runs continue past a human gate, while runs guarded by it wait for the answer
-  (a failed gate blocks them). The programme holds one run per repo.
+  that the programme runs unattended: a run that meets a decision it is not confident to take
+  asks through Agent X and waits, while independent runs go on. The programme holds one run per repo.
   Never hand back a launcher script, Terminal windows, a second command for later, or an overseer
   prompt: each one is another window for the user to keep track of.
 - **State what was merged in step 8**, so the next thread knows what its checkout already carries.

@@ -12,6 +12,7 @@ against a throwaway repo, through the attempt's real git guard.
 
 Behaviour per run comes from the JSON file $STUB_SCENARIO:
   {"runs": {"<run-id>": {"sleep": {"<ticket>": seconds}, "needs": "text", "findings": ["text"],
+                         "ask": "<ticket>" (write asks/<ticket>.html and block it until its answer file exists),
                          "land": "ok | red | no-review"}},
    "decide": {"<event kind>": "resume | retry-land | block | leftover | abandon-leases | none"}}
 A ticket sleeps only on its first build (a marker file in $STUB_DIR), so a resumed run does not.
@@ -74,6 +75,17 @@ def run_session(rd):
     work = st["_run"]["work"]
     for t in pr["tickets"]:
         if st[t]["status"] == "merged":
+            continue
+        if cfg.get("ask") == t and not (rd / "asks" / f"{t}.responses.json").exists():
+            (rd / "asks").mkdir(exist_ok=True)
+            html = rd / "asks" / f"{t}.html"
+            if not html.exists():
+                html.write_text("<html>ask</html>\n")
+                os.utime(html, (time.time() - 60, time.time() - 60))  # past the loop's settle wait
+            st[t]["status"] = "blocked"
+            save(sp, st)
+            with open(rd / "journal.ndjson", "a") as j:
+                j.write(json.dumps({"phase": "needs", "ticket_id": t, "note": f"ask: {html}", "attempt": AID}) + "\n")
             continue
         secs = cfg.get("sleep", {}).get(t)
         mark = STUB / f"slept-{run}-{t}"
