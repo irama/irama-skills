@@ -105,5 +105,5 @@ apps keep the icon they were created with. To see new icons:
 
 - Push one app at a time. Several CI gates running at once on one machine caused
   timing-test failures that do not occur when run alone.
-- Check who else holds a repo's shipping verb before pushing (the conductor).
+- Check who else holds a repo's shipping verb before pushing (the warden).
 - Apps not hosted on Vercel need their own deploy step after the push.

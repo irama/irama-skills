@@ -8,7 +8,7 @@
 
 Warning: a compressed session cannot be resumed with /resume until it is unzipped (gzip -d <file>.gz).
 A transcript is compressed only when it is older than 30 days and nothing holds it: no open file handle,
-no open conductor claim, no live session (ps or register), no parked worktree, no open job card. Each .gz is written to a temp name,
+no open warden claim, no live session (ps or register), no parked worktree, no open job card. Each .gz is written to a temp name,
 verified to decompress to identical bytes, given the source's mtime, renamed, and only then is the
 original deleted. Never an in-place write.
 """
@@ -79,7 +79,7 @@ def live_text():
 
 
 def live_register_sessions(home):
-    """Session ids the conductor register lists with a live pid."""
+    """Session ids the warden register lists with a live pid."""
     sys.path.insert(0, str(HERE.parent / "threads" / "assets"))
     import register as R
     R.STATE = home / ".claude" / "state"
@@ -88,7 +88,7 @@ def live_register_sessions(home):
 
 
 def claimed_sessions(home):
-    """Sessions owning an open or held conductor claim. Dead or alive: the claim is the reason to keep it."""
+    """Sessions owning an open or held warden claim. Dead or alive: the claim is the reason to keep it."""
     sys.path.insert(0, str(HERE.parent / "threads" / "assets"))
     import register as R
     R.STATE = home / ".claude" / "state"
@@ -145,7 +145,7 @@ def candidates(home, now, holders):
         elif sid and (sid in holders.get("live", ()) or sid in (holders.get("ps") or "")):
             why = "live session"
         elif sid in holders["claimed"]:
-            why = "conductor claim"
+            why = "warden claim"
         elif sid in holders["jobs"]:
             why = "open job card"
         elif f.relative_to(home / ".claude" / "projects").parts[0] in parked_slugs:
@@ -270,7 +270,7 @@ def reader_files(home):
     """The G1 readers that must understand .jsonl.gz before anything is compressed."""
     skills = HERE.parent
     return {"kb (xagent/kb/sessions.py)": home / "LOCAL-DEV" / "xagent" / "kb" / "sessions.py",
-            "conductor (threads/assets/register.py)": skills / "threads" / "assets" / "register.py",
+            "warden (threads/assets/register.py)": skills / "threads" / "assets" / "register.py",
             "cleanup (discover.py)": HERE / "discover.py",
             "jobs poller (jobs/assets/poll.sh)": skills / "jobs" / "assets" / "poll.sh",
             "jobs (jobs/assets/jobs.py)": skills / "jobs" / "assets" / "jobs.py",

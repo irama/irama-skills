@@ -191,7 +191,7 @@ names, version numbers, scores, thresholds or hashes.>
 
 ## Execution, for each picked job, in order
 
-1. **Claim**, conductor first, then the hub. Stop on either refusal: another session has
+1. **Claim**, warden first, then the hub. Stop on either refusal: another session has
    the job. Say who holds it and skip the job.
 
    ```bash
@@ -202,11 +202,11 @@ names, version numbers, scores, thresholds or hashes.>
 
    The hub claim is exclusive across machines. It is not exclusive between two sessions on
    one machine, because both read the same claim token from `claims.json` and the hub treats
-   the second call as a retry. The conductor claim is what separates those two sessions.
-   If the hub refuses after the conductor claim succeeded, sign off
+   the second call as a retry. The warden claim is what separates those two sessions.
+   If the hub refuses after the warden claim succeeded, sign off
    `jobs:JOB-<id> --status incomplete` before you skip. When the hub claim returns
    `UNREACHABLE` (status 0), the hub may already have committed it, so run `$J claim <id>`
-   again: a repeat is a safe retry. Release the conductor claim only when the hub refuses
+   again: a repeat is a safe retry. Release the warden claim only when the hub refuses
    outright, or stays unreachable after the retry (then say the claim may be held).
 2. **Size** it with the chain-sizing table in the global instructions (one-line fix → `quick`;
    single bounded change → `build`; unclear intent → `grill`; unproven design → `prototype`;
@@ -241,7 +241,7 @@ names, version numbers, scores, thresholds or hashes.>
 5. **prototype, to_driver, wayfinder:** post the reason and the exact command to run in that
    repo (for example `/to-driver <one-line idea>`), then move the job to In review. These make
    multi-session artefacts that belong in that repo's own thread. Do not start them here.
-6. **Close the conductor claim** from step 1 when the job leaves In progress (In review,
+6. **Close the warden claim** from step 1 when the job leaves In progress (In review,
    Done, or released). The key is machine-wide, not per repo, so `/jobs JOB-<id>` run from
    two repos still collides:
 
@@ -310,7 +310,7 @@ only.
 0. **Ship on approval (`--ship`).** The poller passes `--ship` when the operator has approved a
    run. Approving is the instruction to ship. Run the [Ship](#ship-for-each-approved-run)
    section for every `approved` run on the job, from the target repo, with all its checks
-   (preflight, conductor claims, review at `/merge`, the re-check before the push, `/push`
+   (preflight, warden claims, review at `/merge`, the re-check before the push, `/push`
    with its migrations, build and deploy check). Any refusal stops that run and goes on the
    card. Do nothing else in this session. With `--broker` as well, follow
    [Ship through a broker](#ship-through-a-broker---broker) instead.
@@ -427,11 +427,11 @@ only.
 5. **Any other size:** do not start the work. For `grill`, post the questions as one message
    on the card. For `prototype`, `to_driver` or `wayfinder`, post the reason and the exact
    command, as in Execution step 5. Then move the job to In review.
-6. **Close the conductor claim** as in Execution step 6, `--status incomplete` if you stopped
+6. **Close the warden claim** as in Execution step 6, `--status incomplete` if you stopped
    part-way.
 
 Background mode merges and pushes only in a `--ship` run, through the Ship section. On any hub
-refusal it comments on the card, signs off the conductor claim `--status incomplete`, and
+refusal it comments on the card, signs off the warden claim `--status incomplete`, and
 stops.
 
 ## Data repos on the box
@@ -464,7 +464,7 @@ the target repo.
    and stop. The poller's next tick picks the reply up as a follow-up run (Background
    step 0b), which re-pins or voids the approval.
 
-1. **Preflight, before anything mutates.** Take step 2's conductor claims first, so no other
+1. **Preflight, before anything mutates.** Take step 2's warden claims first, so no other
    thread can land on the default branch between this check and the push. Read the SHA
    production serves from the target's health route (the route `/deploy-wait` polls, usually
    `https://<production domain>/api/health`, with the domain from the repo's docs), and pass it:
@@ -484,7 +484,7 @@ the target repo.
    which gives it a new head commit with the same tree. On
    refusal, `--void` comments why and sets the run back to `committed`, which voids the
    approval. The job stays in In review. Sign off both verbs `--status incomplete`. **Stop.** Report the reasons to the operator.
-2. **Hold the repo's shipping verbs** in the conductor for the whole sequence, so no other
+2. **Hold the repo's shipping verbs** in the warden for the whole sequence, so no other
    thread merges in between:
 
    ```bash

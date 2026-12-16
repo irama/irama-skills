@@ -1,6 +1,6 @@
 ---
 name: threads
-description: See every Claude Code session running on this machine, what work each one holds, and which have gone quiet — then release a stalled thread's claims, or end it. Also records the options the user has turned down, so no thread offers them again. Reads and writes the cross-thread work register, also called THE CONDUCTOR. Use when the user says "threads", "the conductor", "what else is running", "who has the push", "what is thread X doing", "clear that thread", "kill that thread", "log that decline", "what have I said no to", when a shipping verb was refused because another thread holds it, or when they invoke /threads.
+description: See every Claude Code session running on this machine, what work each one holds, and which have gone quiet — then release a stalled thread's claims, or end it. Also records the options the user has turned down, so no thread offers them again. Reads and writes the cross-thread work register, also called THE WARDEN. Use when the user says "threads", "the warden", "what else is running", "who has the push", "what is thread X doing", "clear that thread", "kill that thread", "log that decline", "what have I said no to", when a shipping verb was refused because another thread holds it, or when they invoke /threads.
 argument-hint: "nothing, or a thread name, or: clear <name> / kill <name>"
 ---
 
@@ -10,10 +10,10 @@ Twenty sessions run at once and none of them can see the others. The register at
 `~/.claude/state/work-register.jsonl` is the shared store they claim work in. This
 skill reports it and, when asked, releases or ends a thread.
 
-**"The conductor" means this register.** It is the user's name for it — the thing
+**"The warden" means this register.** It is the user's name for it — the thing
 that keeps twenty independent players from all coming in at once. When they say
-"is that logged with the conductor", "ask the conductor", or "what does the
-conductor know", they are talking about the register and this skill, not about a
+"is that logged with the warden", "ask the warden", or "what does the
+warden know", they are talking about the register and this skill, not about a
 separate system. Answer from `list`, `show` or `declines`.
 
 Every verb below is already implemented in `assets/register.py`. Run that script;

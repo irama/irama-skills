@@ -17,11 +17,17 @@ Statuses: pending -> in-progress -> merged | blocked | skipped
 
     python3 driver_state.py init <run-dir> <ticket-id> [<ticket-id> ...]
     python3 driver_state.py lock <run-dir> [--stale-hours N]
-    python3 driver_state.py unlock <run-dir>
+    python3 driver_state.py unlock <run-dir> [--token T]
     python3 driver_state.py set-status <run-dir> <ticket-id> <status> [--commit SHA] [--reviewer NAME]
     python3 driver_state.py get-status <run-dir> <ticket-id>
     python3 driver_state.py summary <run-dir>
     python3 driver_state.py reconcile <run-dir> --repo <path> --integration-branch <branch>
+    python3 driver_state.py heartbeat <run-dir> --owner TOKEN [--interval S]
+    python3 driver_state.py finish <run-dir>
+    python3 driver_state.py claim-tickets T [T ...] --run-id ID --run-dir D --branch B [--repo R]
+    python3 driver_state.py release-tickets --run-id ID --landed SHA --target REF [--repo R]
+    python3 driver_state.py release-tickets --abandon ID [T ...] [--repo R]
+    python3 driver_state.py leases [--repo R]
     python3 driver_state.py --selftest
 
 Exit codes: 0 ok, 1 error (e.g. lock held), 2 bad usage.
@@ -165,11 +171,26 @@ def _win_procs():
     return table
 
 
+def _exe_name(command):
+    """Basename of a command's executable, without quotes or a Windows `.exe`."""
+    exe = command.strip()
+    if exe.startswith('"'):
+        exe = exe[1:].split('"', 1)[0]
+    else:
+        exe = exe.split(" ", 1)[0]
+    name = os.path.basename(exe.replace("\\", "/"))
+    return name[:-4] if name.lower().endswith(".exe") else name
+
+
 def _owner_pid():
     """The long-lived agent process above this short-lived CLI call.
 
     This process exits as soon as the command returns, so its own pid is
-    useless as a liveness signal. Same walk register.py does."""
+    useless as a liveness signal. Same walk register.py does. A supervisor that
+    owns the agent process names it outright with DRIVER_OWNER_PID."""
+    explicit = os.environ.get("DRIVER_OWNER_PID", "")
+    if explicit.isdigit() and int(explicit) > 1:
+        return int(explicit)
     pid = os.getpid()
     table = _win_procs() if os.name == "nt" else None
     for _ in range(12):
@@ -186,7 +207,10 @@ def _owner_pid():
             if not out:
                 return None
             parent, _, command = out.partition(" ")
-        if "claude" in command and "native-binary" in command:
+        # The desktop build runs `.../native-binary/claude`; the CLI and every
+        # `claude -p` run a binary named plain `claude`.
+        if "claude" in command and "native-binary" in command or \
+                _exe_name(command) == "claude":
             return pid
         try:
             pid = int(parent)
@@ -213,8 +237,16 @@ def _pid_start(pid):
 
 
 def _owner_record():
+    """DRIVER_OWNER_PID_START pins the start time the supervisor saw, so a pid
+    recycled before the lock is taken never passes as the owner. DRIVER_LOCK_TOKEN
+    is the supervisor's lock token: once recorded, only its holder can unlock."""
     pid = _owner_pid()
-    return {"pid": pid, "pid_start": _pid_start(pid), "started": time.time()}
+    start = (os.environ.get("DRIVER_OWNER_PID_START") if os.environ.get("DRIVER_OWNER_PID")
+             else None) or _pid_start(pid)
+    record = {"pid": pid, "pid_start": start, "started": time.time()}
+    if os.environ.get("DRIVER_LOCK_TOKEN"):
+        record["token"] = os.environ["DRIVER_LOCK_TOKEN"]
+    return record
 
 
 def _owner_is_live(owner, stale_hours=None):
@@ -249,7 +281,7 @@ def _git_common_dir(repo):
     return os.path.abspath(os.path.join(repo, res.stdout.strip()))
 
 
-def _flock(repo, name, wait_seconds):
+def _flock(repo, name, wait_seconds, path=None):
     """A kernel lock held by THIS process for the whole critical section.
 
     ponytail: flock, not a lock directory with an owner token. The kernel drops
@@ -257,13 +289,15 @@ def _flock(repo, name, wait_seconds):
     acquire/release pair whose acquiring process has already exited. macOS has
     no flock(1), hence Python. Upgrade path if a lock is ever needed across
     machines: a real lease service, not a longer timeout."""
-    common = _git_common_dir(repo)
-    if not common:
-        print(f"not a git repo: {repo}", file=sys.stderr)
-        return None
-    d = os.path.join(common, "driver-locks")
-    os.makedirs(d, exist_ok=True)
-    handle = open(os.path.join(d, f"{name}.lock"), "a+")
+    if path is None:
+        common = _git_common_dir(repo)
+        if not common:
+            print(f"not a git repo: {repo}", file=sys.stderr)
+            return None
+        d = os.path.join(common, "driver-locks")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{name}.lock")
+    handle = open(path, "a+")
     deadline = time.time() + max(0.0, wait_seconds)
     while True:
         try:
@@ -299,6 +333,122 @@ def cmd_with_lock(args):
         return subprocess.run(command).returncode
     finally:
         handle.close()
+
+
+def _claims_paths(repo):
+    """Markdown-tracker leases: <git-common-dir>/driver-claims.json and its own lock file,
+    driver-claims.lock (never land's lock, so a claim never waits for a gate). Untracked and
+    shared by every worktree. DRIVER_CLAIMS_DIR moves both (tests)."""
+    d = os.environ.get("DRIVER_CLAIMS_DIR") or _git_common_dir(repo)
+    if not d:
+        return None, None
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "driver-claims.json"), os.path.join(d, "driver-claims.lock")
+
+
+def _read_leases(path):
+    """{ticket: lease}. A missing file is no leases; a corrupt one raises, because reading it
+    as empty would free every claim at once."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def _run_token(run_dir):
+    """The run's lock token: the supervisor's DRIVER_LOCK_TOKEN, else the lock's `started`."""
+    if os.environ.get("DRIVER_LOCK_TOKEN"):
+        return os.environ["DRIVER_LOCK_TOKEN"]
+    try:
+        with open(os.path.join(_lock_dir(run_dir), "owner.json")) as f:
+            owner = json.load(f)
+        return str(owner.get("token") or owner.get("started"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _with_leases(repo, wait, change):
+    """Run change(leases) under the claims lock; write the file back when it returns True."""
+    path, lock = _claims_paths(repo)
+    if not path:
+        print(f"not a git repo: {repo}", file=sys.stderr)
+        return 1
+    handle = _flock(repo, "driver-claims", wait, path=lock)
+    if handle is None:
+        print("the claims lock is held by another process", file=sys.stderr)
+        return 1
+    try:
+        leases = _read_leases(path)
+        rc, dirty = change(leases)
+        if dirty:
+            atomic_write_json(path, leases)
+        return rc
+    finally:
+        handle.close()
+
+
+def cmd_claim_tickets(args):
+    """Lease the whole ticket set to one run, all or none. Leases the same run already holds
+    count as its own, so a resume can claim again. Exit 1, nothing written, when any ticket is
+    leased to another run."""
+    def change(leases):
+        held = [t for t in args.tickets if t in leases and leases[t].get("run_id") != args.run_id]
+        if held:
+            for t in held:
+                lease = leases[t]
+                print(f"{t}: leased to run {lease.get('run_id')} ({lease.get('branch')}, "
+                      f"{lease.get('run_dir')})", file=sys.stderr)
+            return 1, False
+        token = args.token or _run_token(args.run_dir)
+        now = time.time()
+        for t in args.tickets:
+            leases[t] = {"ticket": t, "run_id": args.run_id, "run_dir": args.run_dir,
+                         "branch": args.branch, "token": token, "ts": now}
+        print(json.dumps(sorted(args.tickets)))
+        return 0, True
+    return _with_leases(args.repo, args.wait, change)
+
+
+def cmd_release_tickets(args):
+    """Free a run's leases. --landed SHA --target REF frees all of them, only when SHA is on REF
+    (the run has landed). --abandon frees the named tickets, or all of the run's when none are
+    named, with no check. Prints the freed tickets."""
+    if bool(args.landed) == bool(args.abandon) or (args.landed and not args.target):
+        print("give --run-id with --landed SHA --target REF, or --abandon RUN_ID", file=sys.stderr)
+        return 2
+    run_id = args.abandon or args.run_id
+    if not run_id:
+        print("--landed needs --run-id", file=sys.stderr)
+        return 2
+    path, _ = _claims_paths(args.repo)
+    if path and not os.path.exists(path):  # a GitHub-tracker repo: nothing to free, write nothing
+        print("[]")
+        return 0
+    if args.landed:
+        if _git(args.repo, "merge-base", "--is-ancestor", args.landed, args.target).returncode != 0:
+            print(f"not releasing: {args.landed} is not on {args.target}", file=sys.stderr)
+            return 1
+
+    def change(leases):
+        named = set(args.tickets) if args.abandon and args.tickets else None
+        freed = sorted(t for t, lease in leases.items()
+                       if lease.get("run_id") == run_id and (named is None or t in named))
+        for t in freed:
+            del leases[t]
+        print(json.dumps(freed))
+        return 0, bool(freed)
+    return _with_leases(args.repo, args.wait, change)
+
+
+def cmd_leases(args):
+    """Print every lease as JSON (advisory read, no lock: the file is replaced atomically)."""
+    path, _ = _claims_paths(args.repo)
+    if not path:
+        print(f"not a git repo: {args.repo}", file=sys.stderr)
+        return 1
+    print(json.dumps(_read_leases(path), indent=1, sort_keys=True))
+    return 0
 
 
 def _git(repo, *args):
@@ -693,8 +843,29 @@ def _journal(args, entry):
 RUN_KEY = "_run"  # reserved: run metadata, never a ticket id
 
 
+def _read_text_file(path):
+    """Untrusted text (ticket- or programme-derived) arrives in a file the model wrote, so it
+    never passes through a shell. One trailing newline is the editor's, not the text's."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    return text[:-1] if text.endswith("\n") else text
+
+
 def cmd_note(args):
-    _journal(args, {"phase": args.phase, "note": args.text})
+    text = args.text
+    if getattr(args, "text_file", None):
+        if text is not None:
+            print("note: give the text or --text-file, not both", file=sys.stderr)
+            return 2
+        text = _read_text_file(args.text_file)
+    if text is None:
+        print("note: text or --text-file is required", file=sys.stderr)
+        return 2
+    entry = {"phase": args.phase, "note": text}
+    attempt = _current_attempt(args.run_dir)
+    if attempt is not None:
+        entry["attempt"] = attempt  # finish counts only this attempt's needs/findings
+    _journal(args, entry)
     return 0
 
 
@@ -715,38 +886,38 @@ def _exclude_scratch(run_dir):
 
 
 def cmd_init(args):
+    """Create the run dir's state. Re-running it is safe: tickets already in state keep their
+    status, given tickets missing from it are added as pending (a `set-status ... skipped` that ran
+    first created state.json with only that ticket), and _run is recorded once."""
     os.makedirs(args.run_dir, exist_ok=True)
     _exclude_scratch(args.run_dir)
     os.makedirs(os.path.join(args.run_dir, "handoffs"), exist_ok=True)
-    if os.path.exists(_state_path(args.run_dir)):
-        state = load_state(args.run_dir)
-        if (args.integration_branch or args.work) and RUN_KEY not in state:
-            state[RUN_KEY] = {"run_id": os.path.basename(os.path.abspath(args.run_dir)),
-                              "run_dir": os.path.abspath(args.run_dir),
-                              "work": os.path.abspath(args.work) if args.work else None,
-                              "integration_branch": args.integration_branch,
-                              "default_ref": args.default_ref,
-                              "base": args.base, "ts": time.time()}
-            atomic_write_json(_state_path(args.run_dir), state)
-            print(f"run-dir already initialised: {args.run_dir} — recorded its identity")
-            return 0
-        print(f"run-dir already initialised: {args.run_dir}", file=sys.stderr)
-        return 0
-    state = {tid: {"status": "pending", "commit": None, "reviewer": None, "ts": time.time()}
-             for tid in args.ticket_ids}
-    if args.integration_branch or args.work:
+    existed = os.path.exists(_state_path(args.run_dir))
+    state = load_state(args.run_dir) if existed else {}
+    added = [tid for tid in args.ticket_ids if tid not in state]
+    for tid in added:
+        state[tid] = {"status": "pending", "commit": None, "reviewer": None, "ts": time.time()}
+    recorded = (args.integration_branch or args.work) and RUN_KEY not in state
+    if recorded:
         state[RUN_KEY] = {"run_id": os.path.basename(os.path.abspath(args.run_dir)),
                           "run_dir": os.path.abspath(args.run_dir),
                           "work": os.path.abspath(args.work) if args.work else None,
                           "integration_branch": args.integration_branch,
                           "default_ref": args.default_ref,
                           "base": args.base, "ts": time.time()}
+    if existed and not added and not recorded:
+        print(f"run-dir already initialised: {args.run_dir}", file=sys.stderr)
+        return 0
     open(_journal_path(args.run_dir), "a").close()
-    for tid in args.ticket_ids:
+    for tid in added:
         append_journal(args.run_dir, {"ticket_id": tid, "status": "pending",
                                       "commit": None, "reviewer": None})
     atomic_write_json(_state_path(args.run_dir), state)
-    print(f"initialised {len(args.ticket_ids)} ticket(s) in {args.run_dir}")
+    if existed:
+        print(f"run-dir already initialised: {args.run_dir}, added {len(added)} ticket(s)"
+              + (", recorded its identity" if recorded else ""))
+    else:
+        print(f"initialised {len(added)} ticket(s) in {args.run_dir}")
     return 0
 
 
@@ -811,6 +982,15 @@ def cmd_unlock(args):
             owner = json.load(f)
     except (json.JSONDecodeError, OSError):
         owner = {}
+    if owner.get("token"):
+        given = getattr(args, "token", None) or os.environ.get("DRIVER_LOCK_TOKEN")
+        if given != owner["token"]:
+            print("not releasing: the lock carries a supervisor token and none matching "
+                  "was given (--token or DRIVER_LOCK_TOKEN)", file=sys.stderr)
+            return 1
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        print("lock released")
+        return 0
     mine = _owner_pid()
     if owner.get("pid") and owner.get("pid") != mine and _owner_is_live(owner):
         print(f"not releasing: the lock belongs to pid {owner['pid']}, not {mine}",
@@ -907,15 +1087,21 @@ def progress_line(state, label, now=None):
             f"{count['in-progress']} in progress. Running {dur(elapsed)}. {eta}")
 
 
+def _live_owner(run_dir):
+    """The lock's owner record while a live run holds it, else None."""
+    try:
+        with open(os.path.join(_lock_dir(run_dir), "owner.json")) as f:
+            owner = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return owner if _owner_is_live(owner) else None
+
+
 def cmd_progress(args):
     """Print the progress line. Exit 3 when no live run holds the lock, so an
     hourly watcher loop stops by itself when the run ends or its thread dies."""
-    try:
-        with open(os.path.join(_lock_dir(args.run_dir), "owner.json")) as f:
-            owner = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return 3
-    if not _owner_is_live(owner):
+    owner = _live_owner(args.run_dir)
+    if owner is None:
         return 3
     # 'started' is the lock-acquisition timestamp, written fresh by _owner_record()
     # every time the lock is taken — unique per acquisition even when the pid is
@@ -930,6 +1116,85 @@ def cmd_progress(args):
         print(token if token is not None else "none")
         return 0
     print(progress_line(load_state(args.run_dir), args.label))
+    return 0
+
+
+def cmd_heartbeat(args):
+    """Background mode's stand-in for the Telegram watcher: one journal `note` every
+    interval, so a long worker call never reads as a stall. Exits at the first tick
+    after the lock is released, its owner dies, or a resumed attempt relocks (the
+    acquisition token no longer matches), so it never outlives its run."""
+    interval = args.interval or float(os.environ.get("DRIVER_NOTE_INTERVAL") or 900)
+    label = _read_text_file(args.label_file).strip() if args.label_file else args.label
+    # ponytail: one long-lived loop, not the watcher's self-relaunch; the supervisor reaps the group
+    while True:
+        time.sleep(interval)
+        owner = _live_owner(args.run_dir)
+        if owner is None or str(owner.get("started")) != str(args.owner):
+            return 0
+        append_journal(args.run_dir, {"ticket_id": None, "phase": "note",
+                                      "note": progress_line(load_state(args.run_dir), label)})
+
+
+PROGRAMME_RUN = "programme-run.json"
+FINISHED = "finished.json"
+
+
+def _current_attempt(run_dir):
+    """programme-run.json's attempt id, or None outside a background run."""
+    try:
+        with open(os.path.join(run_dir, PROGRAMME_RUN)) as f:
+            return json.load(f)["attempt"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+
+def finish_record(state, attempt, tip, journal_entries, now=None):
+    """The finish marker. Pure, so the selftest pins it. Any ticket not merged, or any
+    question the run would have asked, makes the run `blocked`; nothing else does.
+    Only notes stamped with this attempt count (cmd_note stamps them): a needs note the
+    conductor answered before it resumed the same run dir must not block it forever."""
+    meta = state.get(RUN_KEY) or {}
+    # Findings accumulate across attempts (a crashed attempt's deferred findings must
+    # never be dropped); only questions are scoped to this attempt.
+    current = [e for e in journal_entries if e.get("attempt", attempt) == attempt]
+    blocked = sorted(t for t, e in state.items() if t != RUN_KEY and e.get("status") != "merged")
+    findings = [{"ticket": e.get("ticket_id"), "text": e.get("note")}
+                for e in journal_entries if e.get("phase") == "finding"]
+    asks = [f"{e['ticket_id']}: {e.get('note')}" if e.get("ticket_id") else e.get("note")
+            for e in current if e.get("phase") == "needs"]
+    return {"attempt": attempt,
+            "status": "blocked" if blocked or asks else "ready-to-merge",
+            "branch": meta.get("integration_branch"), "tip": tip,
+            "blocked_tickets": blocked, "findings": findings,
+            "needs": "\n".join(asks) or None, "ts": now or time.time()}
+
+
+def cmd_finish(args):
+    """Write <run-dir>/finished.json, the last step of a background run before unlock.
+    `attempt` is read from programme-run.json now, so it is this attempt's id."""
+    attempt = _current_attempt(args.run_dir)
+    if attempt is None:
+        print(f"no attempt in {PROGRAMME_RUN}: finish is for /driver --background runs",
+              file=sys.stderr)
+        return 1
+    state = load_state(args.run_dir)
+    meta = state.get(RUN_KEY) or {}
+    tip = None
+    if meta.get("work") and meta.get("integration_branch"):
+        tip = _rev(meta["work"], meta["integration_branch"])
+    entries = []
+    if os.path.exists(_journal_path(args.run_dir)):
+        with open(_journal_path(args.run_dir)) as f:
+            for line in f:
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue  # a torn final line
+    record = finish_record(state, attempt, tip, entries)
+    atomic_write_json(os.path.join(args.run_dir, FINISHED), record)
+    print(f"{FINISHED}: {record['status']}, {len(record['blocked_tickets'])} not landed, "
+          f"{len(record['findings'])} finding(s) deferred")
     return 0
 
 
@@ -1000,6 +1265,7 @@ def build_parser():
 
     s = sub.add_parser("unlock")
     s.add_argument("run_dir")
+    s.add_argument("--token", help="the supervisor's lock token (default: $DRIVER_LOCK_TOKEN)")
     s.set_defaults(func=cmd_unlock)
 
     s = sub.add_parser("set-status")
@@ -1014,7 +1280,9 @@ def build_parser():
     s.add_argument("run_dir")
     s.add_argument("ticket_id")
     s.add_argument("phase")
-    s.add_argument("text")
+    s.add_argument("text", nargs="?")
+    s.add_argument("--text-file", help="read the note text from this file (background mode: "
+                   "untrusted text never passes through a shell)")
     s.set_defaults(func=cmd_note)
 
     s = sub.add_parser("env", help="print the run's identity as shell assignments")
@@ -1039,12 +1307,52 @@ def build_parser():
                    "token ('started' timestamp), or 'none' if owner.json predates it")
     s.set_defaults(func=cmd_progress)
 
+    s = sub.add_parser("heartbeat", help="background mode: journal a progress note every "
+                       "interval until the lock is released or changes owner")
+    s.add_argument("run_dir")
+    s.add_argument("--owner", required=True, help="acquisition token from progress --owner-only")
+    s.add_argument("--label", default="")
+    s.add_argument("--label-file", help="read the label from this file (overrides --label)")
+    s.add_argument("--interval", type=float, help="seconds (default $DRIVER_NOTE_INTERVAL or 900)")
+    s.set_defaults(func=cmd_heartbeat)
+
+    s = sub.add_parser("finish", help="background mode: write finished.json from state, "
+                       "the journal's finding/needs notes and programme-run.json's attempt")
+    s.add_argument("run_dir")
+    s.set_defaults(func=cmd_finish)
+
     s = sub.add_parser("with-lock", help="run a command holding a repo-wide lock")
     s.add_argument("name")
     s.add_argument("--repo", default=".")
     s.add_argument("--wait", type=float, default=0.0,
                    help="seconds to wait for the lock (default: fail immediately)")
     s.set_defaults(func=cmd_with_lock, command=[])
+
+    s = sub.add_parser("claim-tickets", help="markdown tracker: lease a run's whole ticket "
+                       "set, all or none")
+    s.add_argument("tickets", nargs="+")
+    s.add_argument("--repo", default=".")
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--run-dir", required=True)
+    s.add_argument("--branch", required=True, help="the run's integration branch")
+    s.add_argument("--token", help="default: $DRIVER_LOCK_TOKEN, else the run lock's token")
+    s.add_argument("--wait", type=float, default=30.0)
+    s.set_defaults(func=cmd_claim_tickets)
+
+    s = sub.add_parser("release-tickets", help="markdown tracker: free a landed or abandoned "
+                       "run's leases")
+    s.add_argument("tickets", nargs="*", help="with --abandon: only these (default: all)")
+    s.add_argument("--repo", default=".")
+    s.add_argument("--run-id")
+    s.add_argument("--landed", metavar="SHA", help="free all of --run-id's leases once SHA is on --target")
+    s.add_argument("--target", help="the branch the run landed on")
+    s.add_argument("--abandon", metavar="RUN_ID")
+    s.add_argument("--wait", type=float, default=30.0)
+    s.set_defaults(func=cmd_release_tickets)
+
+    s = sub.add_parser("leases", help="markdown tracker: print every lease")
+    s.add_argument("--repo", default=".")
+    s.set_defaults(func=cmd_leases)
 
     s = sub.add_parser("land", help="gate a candidate merge, then advance the target by CAS")
     s.add_argument("--work", required=True, help="worktree to build the candidate in")
@@ -1097,6 +1405,153 @@ def _land(repo, gate="true", source="feature", target="main", run_dir=None):
     return cmd_land(argparse.Namespace(work=repo, target=target, source=source,
                                        gate=gate, message=None, run_dir=run_dir,
                                        ticket_id="t1"))
+
+
+def selftest_leases():
+    """Area C: markdown-tracker claims are leases outside tracked files."""
+    import tempfile as tf
+    me = os.path.abspath(__file__)
+
+    def ds(*a, cwd=None):
+        return subprocess.run([sys.executable, me, *a], capture_output=True, text=True, cwd=cwd)
+
+    def leases(repo):
+        return json.loads(ds("leases", "--repo", repo).stdout)
+
+    # (mt0) DRIVER_CLAIMS_DIR moves the lease file; without it the file is in the common git dir.
+    with tf.TemporaryDirectory() as repo, tf.TemporaryDirectory() as alt:
+        _fixture_repo(repo)
+        assert _claims_paths(repo)[0] == os.path.join(_git_common_dir(repo), "driver-claims.json")
+        os.environ["DRIVER_CLAIMS_DIR"] = alt
+        try:
+            assert _claims_paths(repo) == (os.path.join(alt, "driver-claims.json"),
+                                           os.path.join(alt, "driver-claims.lock"))
+        finally:
+            os.environ.pop("DRIVER_CLAIMS_DIR", None)
+    print("ok: (mt0) the lease root is the common git dir, overridable by DRIVER_CLAIMS_DIR")
+
+    # (mt1) two concurrent overlapping claims: exactly one wins, the loser holds nothing.
+    with tf.TemporaryDirectory() as repo:
+        _fixture_repo(repo)
+        _, lock = _claims_paths(repo)
+        gate = _flock(repo, "driver-claims", 0, path=lock)  # hold the lock so both start waiting
+        a = subprocess.Popen([sys.executable, me, "claim-tickets", "t1", "t2", "--repo", repo,
+                              "--run-id", "ra", "--run-dir", "/x/ra", "--branch", "driver/ra",
+                              "--token", "ka", "--wait", "20"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        b = subprocess.Popen([sys.executable, me, "claim-tickets", "t2", "t3", "--repo", repo,
+                              "--run-id", "rb", "--run-dir", "/x/rb", "--branch", "driver/rb",
+                              "--token", "kb", "--wait", "20"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(0.5)
+        gate.close()
+        rcs = {"ra": a.wait(timeout=30), "rb": b.wait(timeout=30)}
+        assert sorted(rcs.values()) == [0, 1], rcs
+        winner = "ra" if rcs["ra"] == 0 else "rb"
+        held = leases(repo)
+        assert {lease["run_id"] for lease in held.values()} == {winner}, held
+        assert set(held) == ({"t1", "t2"} if winner == "ra" else {"t2", "t3"})
+        lease = held["t2"]
+        assert lease["branch"] == f"driver/{winner}" and lease["run_dir"] == f"/x/{winner}"
+        assert lease["token"] == ("ka" if winner == "ra" else "kb") and lease["ts"]
+        # the winner claiming again (a resume) is fine; the loser still gets nothing
+        assert ds("claim-tickets", *sorted(held), "--repo", repo, "--run-id", winner,
+                  "--run-dir", f"/x/{winner}", "--branch", f"driver/{winner}").returncode == 0
+    print("ok: (mt1) concurrent overlapping claim-tickets: one winner, the loser holds nothing")
+
+    # (mt2) a lease survives unlock; (mt3) it is released only after the run lands; (mt4) abandon.
+    with tf.TemporaryDirectory() as repo, tf.TemporaryDirectory() as run_dir:
+        _fixture_repo(repo)
+        subprocess.run(["git", "-C", repo, "branch", "driver/ra", "feature"], check=True)
+        os.environ["DRIVER_OWNER_PID"] = str(os.getpid())
+        try:
+            assert cmd_lock(argparse.Namespace(run_dir=run_dir, stale_hours=6.0)) == 0
+            assert ds("claim-tickets", "t1", "t2", "--repo", repo, "--run-id", "ra",
+                      "--run-dir", run_dir, "--branch", "driver/ra").returncode == 0
+            with open(os.path.join(_lock_dir(run_dir), "owner.json")) as f:
+                assert leases(repo)["t1"]["token"] == str(json.load(f)["started"])
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token=None)) == 0
+        finally:
+            os.environ.pop("DRIVER_OWNER_PID", None)
+        assert set(leases(repo)) == {"t1", "t2"}
+        assert ds("claim-tickets", "t2", "--repo", repo, "--run-id", "rb", "--run-dir", "/x",
+                  "--branch", "driver/rb").returncode == 1
+        print("ok: (mt2) a lease survives unlock and still refuses another run")
+        tip = _rev(repo, "driver/ra")
+        r = ds("release-tickets", "--repo", repo, "--run-id", "ra", "--landed", tip, "--target", "main")
+        assert r.returncode == 1 and set(leases(repo)) == {"t1", "t2"}, r.stderr
+        assert ds("release-tickets", "--repo", repo, "--run-id", "ra").returncode == 2
+        subprocess.run(["git", "-C", repo, "merge", "-q", "--ff-only", "driver/ra"], check=True)
+        subprocess.run(["git", "-C", repo, "branch", "-D", "-q", "driver/ra"], check=True)  # pruned
+        r = ds("release-tickets", "--repo", repo, "--run-id", "ra", "--landed", tip, "--target", "main")
+        assert r.returncode == 0 and json.loads(r.stdout) == ["t1", "t2"] and leases(repo) == {}
+        print("ok: (mt3) released only once the landed sha is on the target, branch pruned or not")
+        assert ds("claim-tickets", "t3", "t4", "t5", "--repo", repo, "--run-id", "rc",
+                  "--run-dir", "/x", "--branch", "driver/rc").returncode == 0
+        assert ds("claim-tickets", "t6", "--repo", repo, "--run-id", "rd",
+                  "--run-dir", "/y", "--branch", "driver/rd").returncode == 0
+        r = ds("release-tickets", "--repo", repo, "--abandon", "rc", "t4")
+        assert json.loads(r.stdout) == ["t4"] and set(leases(repo)) == {"t3", "t5", "t6"}
+        r = ds("release-tickets", "--repo", repo, "--abandon", "rc")
+        assert json.loads(r.stdout) == ["t3", "t5"] and set(leases(repo)) == {"t6"}
+        print("ok: (mt4) --abandon frees the named tickets, or all of the run's, never another run's")
+
+    # (mt5) fixture: two runs in one markdown-tracker repo both complete, and the main checkout
+    # stays clean. The status line changes only on each run's branches, in the landing commit.
+    with tf.TemporaryDirectory() as base:
+        repo = os.path.join(base, "repo")
+        _fixture_repo(repo)
+        issues = os.path.join(repo, ".scratch", "feat", "issues")
+        os.makedirs(issues)
+        for n in ("01", "02", "03"):
+            with open(os.path.join(issues, f"{n}.md"), "w") as f:
+                f.write(f"# Ticket {n}\n\nstatus: ready-for-agent\n")
+        with open(os.path.join(repo, ".gitignore"), "w") as f:
+            f.write(".scratch/driver-runs/\n")
+        subprocess.run(["git", "-C", repo, "add", "."], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "tickets"], check=True)
+        runs = {"ra": ["01", "02"], "rb": ["03"]}
+        works = {}
+        for rid, tickets in runs.items():
+            run_dir = os.path.join(repo, ".scratch", "driver-runs", rid)
+            os.makedirs(run_dir)
+            works[rid] = work = os.path.join(base, f"driver-{rid}")
+            subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", f"driver/{rid}",
+                            work, "main"], check=True)
+            assert ds("claim-tickets", *tickets, "--repo", repo, "--run-id", rid, "--run-dir",
+                      run_dir, "--branch", f"driver/{rid}").returncode == 0
+        # a third run overlapping both gets nothing
+        assert ds("claim-tickets", "02", "03", "--repo", repo, "--run-id", "rc", "--run-dir", "/x",
+                  "--branch", "driver/rc").returncode == 1
+        for rid, tickets in runs.items():  # runs interleave: both build before either lands
+            for n in tickets:
+                tw = os.path.join(base, f"t-{n}")
+                subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", f"t{n}", tw,
+                                f"driver/{rid}"], check=True)
+                with open(os.path.join(tw, f"code{n}.txt"), "w") as f:
+                    f.write(n)
+                tf_ = os.path.join(tw, ".scratch", "feat", "issues", f"{n}.md")
+                with open(tf_) as f:
+                    body = f.read().replace("status: ready-for-agent", "status: done")
+                with open(tf_, "w") as f:
+                    f.write(body)
+                subprocess.run(["git", "-C", tw, "add", "."], check=True)
+                subprocess.run(["git", "-C", tw, "commit", "-q", "-m", f"ticket {n}"], check=True)
+                r = ds("land", "--work", works[rid], "--target", f"driver/{rid}", "--source", f"t{n}",
+                       "--gate", "true", "--wait", "30")
+                assert r.returncode == 0, r.stderr
+        for rid in runs:  # /merge lands each driver branch, then makes its release call
+            r = ds("land", "--work", repo, "--target", "main", "--source", f"driver/{rid}",
+                   "--gate", "true", "--wait", "30")
+            assert r.returncode == 0, r.stderr
+            r = ds("release-tickets", "--repo", repo, "--run-id", rid, "--landed",
+                   _rev(repo, "main"), "--target", "main")
+            assert r.returncode == 0, r.stderr
+        assert leases(repo) == {}
+        for n in ("01", "02", "03"):
+            with open(os.path.join(issues, f"{n}.md")) as f:
+                assert "status: done" in f.read(), n
+        porcelain = _git(repo, "status", "--porcelain").stdout
+        assert porcelain == "", porcelain
+    print("ok: (mt5) fixture: two markdown-tracker runs both land; main checkout porcelain is empty")
 
 
 def selftest_land():
@@ -1599,9 +2054,16 @@ def selftest_land():
 
 
 def selftest():
+    assert _exe_name('"C:\\Program Files\\Claude\\claude.exe" -p x') == "claude"
+    assert _exe_name("/usr/local/bin/claude -p x") == "claude"
+    assert _exe_name("claude.EXE") == "claude"
+    assert _exe_name("/bin/zsh -c claude") == "zsh"
     """assert-based self-check for the three scenarios called out in
     docs/driver-spec.md § Testing Decisions, seam 2. Run: python3 driver_state.py --selftest"""
     import tempfile as tf
+    # The selftest must not inherit a supervisor's owner or token.
+    for k in ("DRIVER_OWNER_PID", "DRIVER_OWNER_PID_START", "DRIVER_LOCK_TOKEN", "DRIVER_CLAIMS_DIR"):
+        os.environ.pop(k, None)
 
     # (a) crash after journal-write but before state-file rename -> resume
     #     reconciles from the journal.
@@ -1649,6 +2111,21 @@ def selftest():
         assert rc2 == 1, "second lock attempt should be refused while first is held"
     print("ok: (c) concurrent /driver runs against the same run-dir are refused")
 
+    # (c2) a `set-status ... skipped` that ran before `init` (a lease conflict on a fresh run)
+    #      leaves state.json holding one ticket and no _run; init then adds the rest, keeps the skip.
+    with tf.TemporaryDirectory() as run_dir:
+        cmd_set_status(argparse.Namespace(run_dir=run_dir, ticket_id="t2", status="skipped",
+                                          commit=None, reviewer=None))
+        ns = argparse.Namespace(run_dir=run_dir, ticket_ids=["t1", "t2", "t3"], work=run_dir,
+                                integration_branch="driver/x", default_ref="main", base=None)
+        assert cmd_init(ns) == 0
+        st = load_state(run_dir)
+        assert {k: v["status"] for k, v in st.items() if k != RUN_KEY} == \
+            {"t1": "pending", "t2": "skipped", "t3": "pending"}, st
+        assert st[RUN_KEY]["integration_branch"] == "driver/x", st
+        assert cmd_init(ns) == 0 and load_state(run_dir) == st, "a second init changes nothing"
+    print("ok: (c2) init after an early skip adds the missing tickets and the run identity")
+
     # (d) the progress line paces the ETA on worked tickets only, never skipped ones.
     t0 = 1_000_000.0
     st = {RUN_KEY: {"ts": t0},
@@ -1663,7 +2140,9 @@ def selftest():
         assert cmd_progress(argparse.Namespace(**ns)) == 3
         assert cmd_lock(argparse.Namespace(run_dir=run_dir, stale_hours=6.0)) == 0
         assert cmd_progress(argparse.Namespace(**ns)) == 0
-        assert cmd_progress(argparse.Namespace(**{**ns, "owner": _owner_pid() + 1})) == 3
+        with open(os.path.join(run_dir, ".lock", "owner.json")) as f:
+            held = json.load(f)["started"]
+        assert cmd_progress(argparse.Namespace(**{**ns, "owner": held + 1})) == 3
     print("ok: (d) progress ETA ignores skipped tickets; no live lock stops the watcher")
 
     # (e) --owner-only prints the lock's acquisition token ('started'), not the pid — and a
@@ -1712,6 +2191,181 @@ def selftest():
         assert winners == 1, f"exactly one contender should claim the slot, got {winners}"
     print("ok: (f) mkdir-based slot claim lets exactly one contender through per slot")
 
+    # (g) lock ownership: a plain `claude` CLI is found as the owner, an explicit
+    # DRIVER_OWNER_PID is honoured, a supervisor token gates unlock, and tokenless locks
+    # behave as before.
+    if os.name != "nt":
+        with tf.TemporaryDirectory() as bindir, tf.TemporaryDirectory() as run_dir:
+            fake = os.path.join(bindir, "claude")
+            os.symlink("/bin/sh", fake)  # argv[0] is `.../claude`, as the CLI's is
+            proc = subprocess.Popen([fake, "-c", '"$0" "$1" lock "$2" >/dev/null; :',
+                                     sys.executable, os.path.abspath(__file__), run_dir])
+            assert proc.wait() == 0
+            with open(os.path.join(run_dir, ".lock", "owner.json")) as f:
+                got = json.load(f)["pid"]
+            assert got == proc.pid, f"plain claude owner not found: {got} != {proc.pid}"
+        print("ok: (g1) a plain `claude` CLI process is found as the lock owner")
+    with tf.TemporaryDirectory() as run_dir:
+        os.environ["DRIVER_OWNER_PID"] = str(os.getpid())
+        try:
+            assert _owner_pid() == os.getpid()
+            os.environ["DRIVER_OWNER_PID_START"] = "not the real start"
+            rec = _owner_record()
+            assert rec["pid"] == os.getpid() and rec["pid_start"] == "not the real start"
+            assert not _owner_is_live(rec), "a pinned start that differs means a recycled pid"
+            del os.environ["DRIVER_OWNER_PID_START"]
+            assert _owner_is_live(_owner_record())
+            os.environ["DRIVER_LOCK_TOKEN"] = "tok-1"
+            assert cmd_lock(argparse.Namespace(run_dir=run_dir, stale_hours=6.0)) == 0
+        finally:
+            for k in ("DRIVER_OWNER_PID", "DRIVER_OWNER_PID_START", "DRIVER_LOCK_TOKEN"):
+                os.environ.pop(k, None)
+        # Same pid as the owner, but no token: still refused.
+        os.environ["DRIVER_OWNER_PID"] = str(os.getpid())
+        try:
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token=None)) == 1
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token="wrong")) == 1
+            assert os.path.isdir(_lock_dir(run_dir))
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token="tok-1")) == 0
+            assert not os.path.exists(_lock_dir(run_dir))
+        finally:
+            os.environ.pop("DRIVER_OWNER_PID", None)
+    print("ok: (g2) explicit DRIVER_OWNER_PID honoured; unlock refused without the lock token")
+    with tf.TemporaryDirectory() as run_dir:
+        owner_path = os.path.join(_lock_dir(run_dir), "owner.json")
+        os.makedirs(_lock_dir(run_dir))
+        with open(owner_path, "w") as f:
+            json.dump({"pid": None, "started": time.time()}, f)
+        assert cmd_unlock(argparse.Namespace(run_dir=run_dir)) == 0, "null-pid lock: anyone"
+        if _pid_start(1):  # pid 1 is always live and never this thread's owner
+            os.makedirs(_lock_dir(run_dir))
+            with open(owner_path, "w") as f:
+                json.dump({"pid": 1, "pid_start": _pid_start(1), "started": time.time()}, f)
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir)) == 1, "live other owner"
+            shutil.rmtree(_lock_dir(run_dir))
+    print("ok: (g3) tokenless locks unlock exactly as before")
+
+    # (h1) finish: blocked by any unlanded ticket or a needs note; findings carried; the
+    #      attempt is programme-run.json's at finish time; no programme-run.json -> refused.
+    with tf.TemporaryDirectory() as tmp:
+        repo, run_dir = os.path.join(tmp, "repo"), os.path.join(tmp, "run")
+        _fixture_repo(repo)
+        cmd_init(argparse.Namespace(run_dir=run_dir, ticket_ids=["t1", "t2"], work=repo,
+                                    integration_branch="feature", default_ref="main", base=None))
+        fin = os.path.join(run_dir, FINISHED)
+        assert cmd_finish(argparse.Namespace(run_dir=run_dir)) == 1 and not os.path.exists(fin)
+        with open(os.path.join(run_dir, PROGRAMME_RUN), "w") as f:
+            json.dump({"attempt": "a1"}, f)
+        n = lambda t, ph, text: cmd_note(argparse.Namespace(run_dir=run_dir, ticket_id=t,
+                                                            phase=ph, text=text, text_file=None))
+        for t in ("t1", "t2"):
+            cmd_set_status(argparse.Namespace(run_dir=run_dir, ticket_id=t, status="merged",
+                                              commit="c", reviewer="r"))
+        n("t1", "finding", "deferred in attempt a1")
+        n("t1", "needs", "answered by the conductor before a2")
+        with open(os.path.join(run_dir, PROGRAMME_RUN), "w") as f:
+            json.dump({"attempt": "a2"}, f)  # the loop rewrote it before this attempt
+        n("t1", "finding", "P3 rename later")
+        assert cmd_finish(argparse.Namespace(run_dir=run_dir)) == 0
+        with open(fin) as f:
+            rec = json.load(f)
+        assert rec["attempt"] == "a2" and rec["status"] == "ready-to-merge", rec
+        assert rec["branch"] == "feature" and rec["tip"] == _rev(repo, "feature")
+        assert rec["blocked_tickets"] == [] and rec["needs"] is None
+        assert rec["findings"] == [{"ticket": "t1", "text": "deferred in attempt a1"},
+                                   {"ticket": "t1", "text": "P3 rename later"}], rec
+        assert set(rec) == {"attempt", "status", "branch", "tip", "blocked_tickets",
+                            "findings", "needs", "ts"}
+        cmd_set_status(argparse.Namespace(run_dir=run_dir, ticket_id="t2", status="blocked",
+                                          commit=None, reviewer=None))
+        n("t2", "needs", "May the run call a paid API?")
+        cmd_finish(argparse.Namespace(run_dir=run_dir))
+        with open(fin) as f:
+            rec = json.load(f)
+        assert rec["status"] == "blocked" and rec["blocked_tickets"] == ["t2"]
+        assert rec["needs"] == "t2: May the run call a paid API?"
+        # the conductor answers; a new attempt on the same run dir lands t2 -> ready
+        with open(os.path.join(run_dir, PROGRAMME_RUN), "w") as f:
+            json.dump({"attempt": "a3"}, f)
+        cmd_set_status(argparse.Namespace(run_dir=run_dir, ticket_id="t2", status="merged",
+                                          commit="c", reviewer="r"))
+        cmd_finish(argparse.Namespace(run_dir=run_dir))
+        with open(fin) as f:
+            rec = json.load(f)
+        assert rec["status"] == "ready-to-merge" and rec["needs"] is None, rec
+        assert rec["attempt"] == "a3" and len(rec["findings"]) == 2, rec  # carried, never dropped
+    assert finish_record({"t": {"status": "merged"}}, "a", None,
+                         [{"phase": "needs", "ticket_id": None, "note": "q"}])["status"] == "blocked"
+    print("ok: (h1) finish writes finished.json: status, attempt, tip, findings, needs")
+
+    # (h2) heartbeat journals a note every interval while its acquisition owns the lock,
+    #      writes nothing for a stale token, and exits once the lock is released.
+    with tf.TemporaryDirectory() as run_dir:
+        os.environ["DRIVER_OWNER_PID"] = str(os.getpid())
+        try:
+            assert cmd_lock(argparse.Namespace(run_dir=run_dir, stale_hours=6.0)) == 0
+            with open(os.path.join(_lock_dir(run_dir), "owner.json")) as f:
+                token = str(json.load(f)["started"])
+            me = os.path.abspath(__file__)
+            stale = subprocess.run([sys.executable, me, "heartbeat", run_dir, "--owner", "old",
+                                    "--interval", "0.1"], timeout=10)
+            assert stale.returncode == 0 and not os.path.exists(_journal_path(run_dir))
+            hb = subprocess.Popen([sys.executable, me, "heartbeat", run_dir, "--owner", token,
+                                   "--label", "x driver"], env={**os.environ,
+                                   "DRIVER_NOTE_INTERVAL": "0.2"})
+            time.sleep(1.3)
+            with open(_journal_path(run_dir)) as f:
+                notes = [json.loads(line) for line in f]
+            assert len(notes) >= 3 and all(e["phase"] == "note" for e in notes), notes
+            assert notes[0]["note"].startswith("x driver: ")
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token=None)) == 0
+            assert hb.wait(timeout=5) == 0, "heartbeat must exit once the lock is gone"
+        finally:
+            os.environ.pop("DRIVER_OWNER_PID", None)
+    print("ok: (h2) heartbeat notes every interval and stops with its lock")
+
+    # (h3) hostile ticket text reaches state verbatim through --text-file / --label-file,
+    #      via the real CLI, so no shell or parser step can rewrite it.
+    hostile = ("first line\nNEEDS\nLABEL\nEOF\n$(touch pwned) `touch pwned2` ${HOME}\n"
+               "'single' \"double\" \\back -x --text-file")
+    with tf.TemporaryDirectory() as run_dir:
+        me = os.path.abspath(__file__)
+        tfile = os.path.join(run_dir, "needs-t1.txt")
+        with open(tfile, "w", encoding="utf-8") as f:
+            f.write(hostile + "\n")
+        r = subprocess.run([sys.executable, me, "note", run_dir, "t1", "needs",
+                            "--text-file", tfile], cwd=run_dir)
+        assert r.returncode == 0
+        both = subprocess.run([sys.executable, me, "note", run_dir, "t1", "needs", "x",
+                               "--text-file", tfile], capture_output=True)
+        neither = subprocess.run([sys.executable, me, "note", run_dir, "t1", "needs"],
+                                 capture_output=True)
+        assert both.returncode == 2 and neither.returncode == 2
+        with open(_journal_path(run_dir)) as f:
+            notes = [json.loads(line) for line in f]
+        assert [e["note"] for e in notes] == [hostile], notes
+        assert not any(os.path.exists(os.path.join(run_dir, x)) for x in ("pwned", "pwned2"))
+        lfile = os.path.join(run_dir, "label.txt")
+        with open(lfile, "w", encoding="utf-8") as f:
+            f.write("r driver, $(x) `y` 'q\"\n")
+        os.environ["DRIVER_OWNER_PID"] = str(os.getpid())
+        try:
+            assert cmd_lock(argparse.Namespace(run_dir=run_dir, stale_hours=6.0)) == 0
+            with open(os.path.join(_lock_dir(run_dir), "owner.json")) as f:
+                token = str(json.load(f)["started"])
+            hb = subprocess.Popen([sys.executable, me, "heartbeat", run_dir, "--owner", token,
+                                   "--label-file", lfile, "--interval", "0.2"])
+            time.sleep(0.7)
+            assert cmd_unlock(argparse.Namespace(run_dir=run_dir, token=None)) == 0
+            assert hb.wait(timeout=5) == 0
+        finally:
+            os.environ.pop("DRIVER_OWNER_PID", None)
+        with open(_journal_path(run_dir)) as f:
+            notes = [json.loads(line) for line in f][1:]
+        assert notes and notes[0]["note"].startswith("r driver, $(x) `y` 'q\": "), notes
+    print("ok: (h3) hostile needs text and label arrive verbatim through files")
+
+    selftest_leases()
     selftest_land()
     print("ALL SELFTESTS PASSED")
 
