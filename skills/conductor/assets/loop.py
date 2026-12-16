@@ -190,8 +190,13 @@ def op_leases_released(p, a):
     return p
 
 
+def open_close_out(p):
+    """A close-out event that still counts: one superseded by a reopened gate does not."""
+    return any(e["kind"] == "close-out" and e.get("decision") != "superseded" for e in p["events"])
+
+
 def op_close_out(p, a):
-    if any(e["kind"] == "close-out" for e in p["events"]):
+    if open_close_out(p):
         raise P.Refused("the close-out event is already raised")
     p = P.op_event(p, {"kind": "close-out", "run": None, "detail": a["packet"]})
     return p
@@ -904,7 +909,7 @@ def close_out_packet(p, pdir):
 
 
 def maybe_close_out(pid, p, root):
-    if any(e["kind"] == "close-out" for e in p["events"]):
+    if open_close_out(p):
         return p
     if any(a["status"] in LIVE for a in p.get("attempts", {}).values()):
         return p
@@ -928,14 +933,32 @@ def maybe_close_out(pid, p, root):
     return p
 
 
+def wave_note(p, n):
+    """The bubble line. A blocked run is split into the ones that need a person and the knock-ons
+    (blocked only because a gate before them failed), and the ones that need a person are named,
+    so the bubble says what to act on rather than a bare count."""
+    note = f"{p['label']}: {n['landed']}/{len(p['runs'])} landed"
+    blocked = [r for r in p["runs"] if r["status"] == "blocked"]
+    if not blocked:
+        return note
+    knock = [r for r in blocked if str(r.get("blocked_reason", "")).startswith("gate ")]
+    needs = [r["id"] for r in blocked if r not in knock]
+    if needs:
+        note += f". Needs you: {', '.join(needs)}"
+    if knock:
+        note += f". {len(knock)} more {'waits' if len(knock) == 1 else 'wait'} on {'them' if len(needs) > 1 else 'it' if needs else 'failed gates'}"
+    return note + ". Run /conductor status for the reasons"
+
+
 def announce(pid, p, root):
     """One Agent X link bubble per wave boundary (a run lands or blocks)."""
-    n = {"landed": sum(r["status"] == "landed" for r in p["runs"]),
-         "blocked": sum(r["status"] == "blocked" for r in p["runs"])}
-    if n == p.get("announced", {"landed": 0, "blocked": 0}):
-        return p
+    blocked = sorted(r["id"] for r in p["runs"] if r["status"] == "blocked")
+    n = {"landed": sum(r["status"] == "landed" for r in p["runs"]), "blocked": len(blocked)}
+    seen = p.get("announced", {"landed": 0, "blocked": 0, "blocked_ids": []})
+    if n == {k: seen.get(k) for k in n} and blocked == seen.get("blocked_ids"):
+        return p  # the same runs as last time; a record with no ids (older) posts once
     tool = os.environ.get("CONDUCTOR_XAGENT") or str(Path.home() / ".claude" / "bin" / "xagent-ask")
-    note = f"{p['label']}: {n['landed']}/{len(p['runs'])} landed" + (f", {n['blocked']} blocked" if n["blocked"] else "")
+    note = wave_note(p, n)
     try:
         rc = subprocess.run([tool, "--link", str(P._paths(root, pid)[0]), "--note", note],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode
@@ -944,7 +967,7 @@ def announce(pid, p, root):
     if rc != 0:  # not announced: the next tick tries again
         log(f"{pid}: wave bubble not posted ({tool}: {rc})")
         return p
-    return P.transact(pid, "loop-announce", {"announced": n}, root)
+    return P.transact(pid, "loop-announce", {"announced": dict(n, blocked_ids=blocked)}, root)
 
 
 def step(pid, root=None, now=None):
