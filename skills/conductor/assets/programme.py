@@ -195,6 +195,40 @@ def _move(table, what, cur, new):
         raise Refused(f"{what}: {cur} -> {new} is not allowed")
 
 
+GATE_RUN_BLOCKED = "after run "  # loop.py's failed_reason when an `after` run blocked
+
+
+def reopen_gates(p):
+    """A gate that failed only because an `after` run blocked reopens once no `after` run is
+    blocked, and the runs it blocked go back to waiting. Repeats, so a chain of gates reopens in
+    one write. Called only when a person or a decision resets a blocked run, never every tick: a
+    gate the loop would fail again at once must not flip on each pass."""
+    changed, reopened = True, False
+    while changed:
+        changed = False
+        for g in p.get("gates", []):
+            if g["status"] != "failed" or not str(g.get("failed_reason", "")).startswith(GATE_RUN_BLOCKED):
+                continue
+            if any(_run(p, rid)["status"] == "blocked" for rid in g["after"]):
+                continue
+            g["status"], g["tries"] = "waiting", 0
+            g.pop("failed_reason", None)
+            for rid in g["before"]:
+                r = _run(p, rid)
+                if r["status"] == "blocked" and str(r.get("blocked_reason", "")).startswith(f"gate {g['id']} failed"):
+                    r["status"] = "waiting"
+                    r.pop("blocked_reason", None)
+            changed = reopened = True
+    if reopened:  # work is open again, so a close-out raised for the stuck programme no longer holds
+        for e in p.get("events", []):
+            if e["kind"] != "close-out" or e["status"] == "decided":
+                continue
+            if e["status"] == "running":  # its attempt may already be posting the closing brief
+                raise Refused("a close-out is running; reset the run after it finishes, in a new programme")
+            e.update(status="decided", decision="superseded", reason="a gate reopened before the close-out started")
+    return p
+
+
 def op_init(p, a):
     return a["programme"]
 
@@ -256,7 +290,10 @@ def op_set(p, a):
     r = _run(p, target)
     if status:
         _move(RUN_STATUS, f"run {target}", r["status"], status)
-        r["status"] = status
+        was, r["status"] = r["status"], status
+        if was == "blocked" and status == "waiting":
+            r.pop("blocked_reason", None)
+            reopen_gates(p)
     bad = set(fields) - RUN_FIELDS
     if bad:
         raise Refused(f"run fields not settable: {sorted(bad)}")
@@ -311,11 +348,17 @@ def op_decide(p, a):
     if d == "resume":
         if r["status"] not in ("running", "blocked", "waiting"):
             raise Refused(f"resume: run {r['id']} is {r['status']}")
-        r["status"] = "waiting"  # run_dir kept, so the loop's start step takes the resume path
+        was, r["status"] = r["status"], "waiting"  # run_dir kept, so the loop's start step takes the resume path
+        if was == "blocked":
+            r.pop("blocked_reason", None)
+            reopen_gates(p)
     elif d == "retry-land":
         if r["status"] not in ("landing", "finished", "blocked"):
             raise Refused(f"retry-land: run {r['id']} is {r['status']}")
-        r["status"] = "finished"
+        was, r["status"] = r["status"], "finished"
+        if was == "blocked":
+            r.pop("blocked_reason", None)
+            reopen_gates(p)
     elif d == "block":
         _move(RUN_STATUS, f"run {r['id']}", r["status"], "blocked")
         r["status"], r["blocked_reason"] = "blocked", a.get("reason") or "blocked by decision"
@@ -835,6 +878,44 @@ def selftest():
     assert p["rev"] == 3 and p["runs"][2]["status"] == "running", "whole tail line replayed"
     assert [json.loads(x)["rev"] for x in log.read_text().splitlines()] == [1, 2, 3]
     assert log.read_bytes().endswith(b"\n")
+
+    # (j2) a gate failed by a blocked `after` run reopens, with its chain, when that run is reset
+    gplan = {"label": "g", "runs": [{"id": x, "repo": "/r", "tickets": ["t.md"], "depends_on": d}
+                                    for x, d in (("r1", []), ("r2", ["r1"]), ("r3", ["r2"]))],
+             "gates": [{"id": "g1", "after": ["r1"], "before": ["r2"], "brief": "/b1.html"},
+                       {"id": "g2", "after": ["r2"], "before": ["r3"], "brief": "/b2.html"}],
+             "land_order": ["r1", "r2", "r3"]}
+    transact("gr", "init", {"programme": normalise("gr", gplan)})
+    def chain_block(p, a):
+        _run(p, "r1").update(status="blocked", blocked_reason="needs data")
+        for gid, after, before in (("g1", "r1", "r2"), ("g2", "r2", "r3")):
+            g = next(x for x in p["gates"] if x["id"] == gid)
+            g.update(status="failed", failed_reason=f"after run {after} is blocked")
+            _run(p, before).update(status="blocked", blocked_reason=f"gate {gid} failed: after run {after} is blocked")
+        return p
+    OPS["chain-block"] = chain_block
+    transact("gr", "chain-block", {})
+    transact("gr", "event", {"kind": "close-out"})
+    p = transact("gr", "set", {"target": "r1", "status": "waiting"})
+    assert [g["status"] for g in p["gates"]] == ["waiting", "waiting"], p["gates"]
+    assert [r["status"] for r in p["runs"]] == ["waiting"] * 3 and not any("blocked_reason" in r for r in p["runs"])
+    assert p["events"][-1]["status"] == "decided" and p["events"][-1]["decision"] == "superseded", p["events"]
+    # retry-land on a blocked after-run reopens its gate too
+    transact("gr", "chain-block", {})
+    del OPS["chain-block"]
+    transact("gr", "event", {"kind": "land-failed", "run": "r1"})
+    transact("gr", "set", {"target": f"event:{p['events'][-1]['id'] + 1}", "status": "running"})
+    p = transact("gr", "decide", {"event": p["events"][-1]["id"] + 1, "decision": "retry-land"})
+    assert p["runs"][0]["status"] == "finished" and p["gates"][0]["status"] == "waiting", (p["runs"], p["gates"])
+    # a running close-out refuses the reset, and nothing is written
+    OPS["chain-block"] = chain_block
+    transact("gr2", "init", {"programme": normalise("gr2", gplan)})
+    transact("gr2", "chain-block", {})
+    del OPS["chain-block"]
+    q = transact("gr2", "event", {"kind": "close-out"})
+    transact("gr2", "set", {"target": f"event:{q['events'][-1]['id']}", "status": "running"})
+    assert refused(lambda: transact("gr2", "set", {"target": "r1", "status": "waiting"})), "running close-out"
+    assert open_programme("gr2")["runs"][0]["status"] == "blocked"
 
     # (k) an op only another script registers replays in a reader that never imported it
     fresh("fo")

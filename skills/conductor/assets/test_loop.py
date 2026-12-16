@@ -437,7 +437,18 @@ class Loop(Base):
             self.assertNotIn("announced", self.prog(), f"{tool}: not recorded")
         os.environ["CONDUCTOR_XAGENT"] = str(self.fx.tmp / "xagent-ask")
         L.announce("prog", p, None)
-        self.assertEqual(self.prog()["announced"], {"landed": 1, "blocked": 0})
+        self.assertEqual(self.prog()["announced"], {"landed": 1, "blocked": 0, "blocked_ids": []})
+
+
+    def test_wave_note_names_runs_that_need_you(self):
+        p = {"label": "L", "runs": [{"id": "a", "status": "landed"},
+                                    {"id": "b", "status": "blocked", "blocked_reason": "needs data"},
+                                    {"id": "c", "status": "blocked", "blocked_reason": "gate g failed: after run b is blocked"}]}
+        self.assertEqual(L.wave_note(p, {"landed": 1, "blocked": 2}),
+                         "L: 1/3 landed. Needs you: b. 1 more waits on it. Run /conductor status for the reasons")
+        p["runs"][1]["status"] = "waiting"
+        self.assertEqual(L.wave_note(p, {"landed": 1, "blocked": 1}),
+                         "L: 1/3 landed. 1 more waits on failed gates. Run /conductor status for the reasons")
 
 
 class Gates(Base):
