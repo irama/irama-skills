@@ -78,6 +78,35 @@ def main():
     assert not denied(commit("echo 'command git commit'", "s1", repo)), "quoted text ignored"
     g("-C", repo, "switch", "-q", "main")
     assert not denied(commit("command git commit -m x", "s1", repo)), "default branch allowed"
+
+    # A live /driver run's lease: honoured in a linked worktree, never in the main checkout.
+    common = os.path.join(repo, ".git")
+    tw = os.path.join(home, "tw")
+    g("-C", repo, "worktree", "add", "-q", "-b", "ticket/t1-RUN1", tw)
+    g("-C", repo, "branch", "ticket/t2-RUN1")
+    assert denied(commit("git commit -m x", "w1", tw)), "no lease yet"
+    with open(os.path.join(common, "driver-claims.json"), "w") as fh:
+        json.dump({"t1": {"ticket": "t1", "run_id": "RUN1", "branch": "driver/RUN1"}}, fh)
+    assert not denied(commit("git commit -m x", "w1", tw)), "leased ticket branch, own worktree"
+    g("-C", repo, "switch", "-q", "ticket/t2-RUN1")
+    assert denied(commit("git commit -m x", "w1", repo)), "lease ignored in the main checkout"
+    g("-C", repo, "switch", "-q", "main")
+    with open(os.path.join(common, "driver-claims.json"), "w") as fh:
+        json.dump({"t1": {"ticket": "t1", "run_id": "RUN2", "branch": "driver/RUN2"}}, fh)
+    assert denied(commit("git commit -m x", "w1", tw)), "another run's lease does not cover it"
+    with open(os.path.join(common, "driver-claims.json"), "w") as fh:
+        fh.write("{corrupt")
+    assert denied(commit("git commit -m x", "w1", tw)), "corrupt claims file grants nothing"
+    os.remove(os.path.join(common, "driver-claims.json"))
+
+    # A GitHub-tracked run leases nothing: its live run dir in the main checkout counts instead.
+    rd = os.path.join(repo, ".scratch", "driver-runs", "RUN1")
+    os.makedirs(rd)
+    assert denied(commit("git commit -m x", "w1", tw)), "run dir without state.json"
+    open(os.path.join(rd, "state.json"), "w").write("{}")
+    assert not denied(commit("git commit -m x", "w1", tw)), "live run dir covers its ticket branch"
+    open(os.path.join(rd, "finished.json"), "w").write("{}")
+    assert denied(commit("git commit -m x", "w1", tw)), "a finished run covers nothing"
     print("ok")
 
 
