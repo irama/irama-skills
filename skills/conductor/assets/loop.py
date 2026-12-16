@@ -606,6 +606,23 @@ def run_dir_for(r):
     return str(Path(r["repo"]) / ".scratch" / "driver-runs" / rid)
 
 
+def resolve_tickets(r):
+    """A ticket entry that names a folder (absolute, or relative to the run's repo) becomes the
+    folder's `*.md` files, sorted, read when the run starts. An earlier run in the programme (a plan
+    run) can then write the tickets a later run builds. Returns (tickets, empty folders)."""
+    out, empty = [], []
+    for t in r.get("tickets", []):
+        cand = Path(t) if os.path.isabs(str(t)) else Path(r["repo"]) / str(t)
+        if "://" not in str(t) and not str(t).startswith("#") and cand.is_dir():
+            files = sorted(str(f) for f in cand.glob("*.md") if f.is_file())
+            if not files:
+                empty.append(str(cand))
+            out += files
+        else:
+            out.append(t)
+    return out, empty
+
+
 def start_runs(pid, p, root):
     machine, per, _ = live_load(root)
     for r in p["runs"]:
@@ -618,6 +635,17 @@ def start_runs(pid, p, root):
         prior = [a for a in p.get("attempts", {}).values() if a.get("run") == r["id"] and a["kind"] == "run"]
         if any(a["status"] in LIVE or not A.child_gone(a.get("child")) for a in prior):
             log(f"{pid}: {r['id']}: an earlier attempt's process still lives; no resume yet")
+            continue
+        tickets, empty = resolve_tickets(r)
+        if empty:  # the folder a plan run was to fill is empty: one needs event, never a silent start
+            if not any(e.get("run") == r["id"] and e["kind"] == "needs" and e["status"] != "decided"
+                       for e in p.get("events", [])):
+                try:
+                    p = P.transact(pid, "event", {"kind": "needs", "run": r["id"],
+                                                  "detail": "ticket folder has no .md tickets: " + ", ".join(empty)}, root)
+                    log(f"{pid}: {r['id']}: ticket folder empty: {', '.join(empty)}")
+                except P.Refused as e:
+                    log(f"{pid}: {r['id']}: {e}")
             continue
         run_dir = r.get("run_dir") or run_dir_for(r)
         try:
@@ -636,7 +664,7 @@ def start_runs(pid, p, root):
         extra = [x["text"] for x in p.get("leftovers", []) if x.get("to") == r["id"]]
         write_json(Path(run_dir) / "programme-run.json", {
             "programme": pid, "attempt": rec["id"], "run": r["id"], "repo": r["repo"],
-            "tickets": r.get("tickets", []), "gate": r.get("gate"), "label": p.get("label"),
+            "tickets": tickets, "gate": r.get("gate"), "label": p.get("label"),
             "leftovers": extra})
         spawn(pid, rec["id"], root)
         machine, per[name] = machine + 1, per.get(name, 0) + 1

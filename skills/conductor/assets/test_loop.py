@@ -550,6 +550,29 @@ class Gates(Base):
         self.assertEqual((g["status"], g["expired"], len(self.calls())), ("answered", 1, 2))
         self.assertEqual(sum(e["kind"] == "gate-expired" for e in p["events"]), 1)
 
+    def test_ticket_folder_is_read_when_the_run_starts(self):
+        folder = self.fx.repo / "docs" / "plans" / "x" / "issues"
+        self.init([("plan", ["1"], []), ("build", ["docs/plans/x/issues"], ["plan"])])
+        folder.mkdir(parents=True)  # written after init, as a plan run would
+        for n in ("02-b.md", "01-a.md", "notes.txt"):
+            (folder / n).write_text("t")
+        p = self.drive(self.done)
+        b = self.rn(p, "build")
+        self.assertEqual(json.loads((Path(b["run_dir"]) / "programme-run.json").read_text())["tickets"],
+                         [str(folder / "01-a.md"), str(folder / "02-b.md")])
+
+    def test_empty_ticket_folder_raises_needs_and_never_starts(self):
+        (self.fx.repo / "empty").mkdir()
+        self.init([("build", [str(self.fx.repo / "empty")], [])])
+        L.tick()
+        p = self.prog()
+        self.assertEqual(self.rn(p, "build")["status"], "waiting")
+        ev = [e for e in p["events"] if e["kind"] == "needs" and e["run"] == "build"]
+        self.assertEqual(len(ev), 1)
+        self.assertIn("no .md tickets", ev[0].get("detail") or "")
+        L.tick()
+        self.assertEqual(len([e for e in self.prog()["events"] if e["kind"] == "needs"]), 1, "one event, not one per tick")
+
     def test_gate_with_no_brief_fails_its_runs(self):
         self.init_gate([("a", ["1"], [])], [], ["a"], ["listen"])
         path = self.fx.root / "prog" / "programme.json"

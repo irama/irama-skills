@@ -15,6 +15,25 @@ It ends by **handing back** the `/conductor <programme-id>` invocation. It does 
 programme is expensive and user-triggered, and that boundary is the point. `/to-driver` is the same
 skill under its old name (its file is a stub that loads this one).
 
+## One brief in, one command out
+
+**The owner answers once, up front, and gets one `/conductor` command for everything they named.**
+Never split the scope into "these can be tickets now, the rest later", and never ask a scope
+question in chat. Every input the owner must give (scope calls, taste, budget, anything only they
+can answer) goes into the step 2 brief, together with the assessment from step 1. After that brief,
+the next thing the owner sees is the approval turn with the command.
+
+Work that cannot be ticketed yet still goes into the same programme, as runs (step 7, "Work with no
+tickets yet"):
+
+- **Decided but not specced** (a handoff carries the owner's decisions): a **plan run** writes the
+  spec, ADR, plan review and tickets into a tracked folder, then a **build run** builds that folder.
+- **Needs the owner's taste mid-way** (a design round, a research leg the owner must react to): an
+  **explore run** builds the prototypes and a gate brief, a **gate** delivers that brief, and the
+  run after the gate reads the answers.
+
+Only a question that cannot be asked yet (it depends on what a run will find) waits for a gate.
+
 ## Explore before you coalesce — three optional front doors
 
 Step 1 may conclude the idea is not ready to be grilled into a spec. Say so, name the door,
@@ -38,7 +57,7 @@ It runs the verbs in order and **stops at every human gate**, exactly like `/flu
 non-negotiable, because automating them produces tickets built on unexamined assumptions, which is
 worse than no tickets:
 
-1. **The grilling.** Every question goes to the user, one at a time, and waits. Decisions are
+1. **The grilling.** Every question goes to the user in one brief, and the planning waits for it. Decisions are
    theirs; only *facts* are looked up.
 2. **The ticket breakdown.** `/to-tickets`' own approval step runs in full, presented with the
    tickets already published and the final command beside them.
@@ -91,22 +110,25 @@ KEY="${REPO}:to-conductor:<topic-slug>"   # kebab-case, names the work: watch-da
 Before anything, say what is already decided and what is not:
 
     Decided already: A, B, C
-    Still open: D, E
-    → grill those two first, or go straight to the write-up?
+    Still open: D, E (owner's call) and F, G (mine; I decide them in the write-up)
 
-Wait for the answer. If the conversation already contains enough agreed context — a long design
-discussion, a `/grill-with-docs` run earlier in the thread — skip to step 3 and say so. If the ask
-is one sentence with no context, step 2 is not optional.
+**Do not wait here.** The assessment goes at the top of the step 2 brief, beside the questions. The
+scope is everything the owner named; split it into runs (step 7), never into "now" and "later". If
+no question is the owner's, say so in one line and go straight to step 3. If the ask is one
+sentence with no context, step 2 is not optional.
 
 **Never claim there is enough context in order to skip the interview.** An unexamined assumption
 survives all the way into a built feature.
 
 ### 2. Grill (`/grill-with-docs`)
 
-Invoke the `grilling` skill, but deliver the questions as a `peakstate-brief`, never one at a time
-in chat. Each question carries a recommended answer. Look up every fact in the repo rather than
-asking. Walk the design tree in dependency order: when answers are likely to branch, send the first
-round as a brief and the follow-ups after it lands.
+Invoke the `grilling` skill, but deliver the questions as **one** brief (`mini-brief` for six or
+fewer, otherwise `peakstate-brief`), never one at a time in chat. Each question carries a
+recommended answer. Look up every fact in the repo rather than asking. Ask every question the owner
+can answer now in this one brief, including the ones whose answer the programme only needs later,
+and including whether to skip the ticket-breakdown review of plan runs. A follow-up round is allowed
+only for a question that an earlier answer created; a question that depends on what a run will
+find goes into that run's gate brief, not into a second planning round.
 
 Track decisions as they land; do **not** write files mid-interview. Batch the writing into step 3
 so the docs are coherent rather than a churn of half-decisions.
@@ -207,7 +229,26 @@ other and the order they land. Build it from the published tickets, never from m
   `~/.claude/state/programmes/<programme-id>/gates/<gate-id>.html` (create the folder), and
   record that copy's absolute path as `brief`: a planning worktree is removed after `/merge`,
   and a gate whose brief has gone can never be delivered. The validator refuses a relative path
-  or a non-`.html` one.
+  or a non-`.html` one. **Exception: a gate whose brief an `after` run builds** (an explore run's
+  mockups). Record the same durable path, and the run's last ticket builds the brief there. The
+  loop delivers it only after that run lands; a missing file fails the gate and blocks the runs
+  it guards, which the closing brief names.
+- **Work with no tickets yet** (see "One brief in, one command out"):
+  - A **plan run** has one ticket: a markdown file you write now, holding the handoff path, the
+    decisions from the step 2 brief, and the instruction to write the spec and ADR, run
+    `/codex-plan-review` (or the `adversarial-reviewer` fallback), fold the findings in, and cut
+    the tickets as markdown files into a **tracked** folder, `docs/plans/<slug>/issues/` (never
+    `.scratch/`: a run's gitignored files die with its worktree). Each ticket carries the traps and
+    acceptance items of step 6.
+  - The **build run** that follows lists that folder as its one `tickets` entry and `depends_on`
+    the plan run. The loop reads the folder's `*.md` files, sorted, when the build run starts;
+    an empty folder raises a `needs` event and the run does not start.
+  - An **explore run** has ticket files for the prototypes and the research, and a last ticket that
+    builds the gate brief at the gate's durable path. The run after the gate gets a ticket that
+    reads `<gate-id>.responses.json` beside that brief first, then works from the answers (often a
+    plan run, then a build run).
+  - Plan, explore and build tickets that you write now are markdown files in the repo, committed
+    and merged in step 8, so a run starting from the default branch has them.
 - **`land_order`**: every run exactly once, each after its dependencies.
 - Write the plan as `plan.json` (`label`, `runs` with `id`, `repo` (the **absolute path of the main checkout**; the validator
   refuses a relative one, because the launchd loop has no working folder), `default_ref`, `tickets`,
