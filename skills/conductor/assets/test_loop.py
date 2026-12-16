@@ -609,6 +609,68 @@ class Gates(Base):
         self.assertTrue(L.stuck(p, p["runs"][0]) and L.stuck(p, p["runs"][1]))
 
 
+class Asks(Base):
+    """Runtime asks: a decision the run is not confident to take reaches the owner at once,
+    the rest of the programme runs on, and the run resumes from the answer."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.update(CONDUCTOR_BRIEF_DELIVER=str(harness.HERE / "brief-deliver"),
+                          CONDUCTOR_GATE_ALIVE_S="0.3")
+
+    def calls(self):
+        return self.fx.lines("brief-deliver.ndjson")
+
+    def test_ask_is_delivered_and_the_run_resumes_on_the_answer(self):
+        self.fx.scenario({"runs": {"a": {"ask": "2", "findings": ["DECIDED: used the existing table, reversible"]}},
+                          "brief": ["answer"]})
+        self.init([("a", ["1", "2"], []), ("b", ["3"], [])])
+        p = self.drive(self.done)
+        a = self.rn(p, "a")
+        self.assertEqual((a["status"], self.rn(p, "b")["status"]), ("landed", "landed"))
+        asks = [g for g in p["gates"] if g.get("runtime")]
+        self.assertEqual([(g["status"], g["before"], g["ticket"]) for g in asks], [("answered", ["a"], "2")])
+        self.assertTrue(asks[0].get("consumed"), "the resume attempt consumed the answer")
+        self.assertEqual(len(self.calls()), 1, "one brief for one ask")
+        self.assertFalse(any(e["kind"] == "needs" for e in p["events"]), "an ask is not an exception")
+        builds = [b["ticket"] for b in self.fx.lines("builds.ndjson") if b["run"] == "a"]
+        self.assertEqual(builds, ["1", "2"], "ticket 1 built first, ticket 2 after the answer")
+        self.assertIn("used the existing table", " ".join(x["text"] for x in p["leftovers"] if x.get("source") == "decision"))
+
+    def test_unanswered_ask_holds_its_run_and_the_close_out(self):
+        self.fx.scenario({"runs": {"a": {"ask": "1"}}, "brief": ["listen"]})
+        self.init([("a", ["1"], []), ("b", ["2"], [])])
+        p = self.drive(lambda p: self.rn(p, "b")["status"] == "landed"
+                       and any(g.get("runtime") and g["status"] == "delivered" for g in p["gates"]))
+        for _ in range(5):
+            L.tick()
+            time.sleep(0.1)
+        p = self.prog()
+        self.assertEqual(self.rn(p, "a")["status"], "waiting", "waits for the owner, not blocked")
+        self.assertFalse(any(e["kind"] == "close-out" for e in p["events"]), "no close-out while an ask is open")
+
+
+    def test_failed_ask_blocks_its_run_without_an_exception(self):
+        self.fx.scenario({"runs": {"a": {"ask": "1"}}, "brief": ["die"]})
+        self.init([("a", ["1", "2"], [])])
+        p = self.drive(self.done)
+        a = self.rn(p, "a")
+        self.assertEqual(a["status"], "blocked")
+        self.assertIn("failed", a["blocked_reason"])
+        self.assertFalse(any(e["kind"] == "needs" for e in p["events"]))
+
+    def test_ask_written_at_exit_is_registered_before_settle(self):
+        L.ASK_SETTLE_S = 3600  # even a brand-new file counts once the attempt has ended
+        try:
+            self.fx.scenario({"runs": {"a": {"ask": "1"}}, "brief": ["answer"]})
+            self.init([("a", ["1"], [])])
+            p = self.drive(self.done)
+        finally:
+            L.ASK_SETTLE_S = 5
+        self.assertEqual(self.rn(p, "a")["status"], "landed")
+        self.assertFalse(any(e["kind"] == "needs" for e in p["events"]))
+
+
 class Install(unittest.TestCase):
     def test_install_loop_dry_run(self):
         sh = HERE / "install-loop.sh"

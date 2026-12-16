@@ -35,7 +35,18 @@ written, except for the overrides in this section. Without `--background`, skip 
 actions, and do not wait for a reply. Never invoke `/merge`, `/push`, `/flush`, `/ship`, `/prune`
 or `/commit`, never `git push`, and never `driver_state.py land --target <default-branch>`. The
 run stops on `driver/$RUN_ID`. Where the interactive run would ask a question, record it and carry
-on with the tickets it does not block. **Ticket- and programme-derived text never passes through
+on with the tickets it does not block.
+
+**An ask, in a conductor run.** For a question that fails the confidence test (step 5 item 8),
+build a short brief with the `peakstate-brief` skill straight to
+`$RUN_DIR/asks/<ticket-id>.html` (a second ask for the same ticket is `<ticket-id>-2.html`; never
+reuse a name). It holds the question, what is already built, the options with cost and
+reversibility, and one recommended answer. Then block the ticket with its `needs` note naming the
+file, cascade-skip its dependents and finish the rest. The loop sends the brief to the owner at
+once and resumes this run dir when he answers. **On resume**, for every `blocked` ticket with an
+answer file beside its ask (`asks/<name>.responses.json`), `set-status ... pending` and build it
+from the answer, which wins over your recommendation; cascade-skipped dependents go back to
+`pending` too. **Ticket- and programme-derived text never passes through
 the shell**, not even a quoted heredoc (the text could contain its delimiter). Write the text with
 the Write tool to a file under the run dir, for example `$RUN_DIR/notes/<ticket-id>-needs-1.txt`
 (the question, your recommendation, the alternative), then pass only the path:
@@ -637,12 +648,18 @@ For each ticket whose blockers are all `merged` (never `in-progress`):
    then **re-arm the hourly progress check** (the single-shot block in step 3) with
    `run_in_background: true`. Every ticket boundary re-arms it, landed or blocked, so the next
    hourly slot is always covered by a fresh background check.
-8. A showstopper question from the worker or the orchestrator (irreversible action, missing
-   credential, a taste call only the user can make) → same as a failure: `blocked`, log the exact question +
-   your recommendation + the alternative, send the **blocked-ticket ping** (below),
-   cascade-skip dependents, continue.
-9. Non-blocking questions the worker hits → take the sensible default per the user's standing
-   rule, proceed, note the default taken in that ticket's summary line.
+8. A question the plan did not settle → apply **Decisions during a run** (below). Not confident:
+   `blocked`, log the exact question + your recommendation + the alternative (in a conductor run,
+   as an ask brief), send the **blocked-ticket ping** (below), cascade-skip dependents, continue.
+9. Confident → take the call, proceed, and record it: a `finding` note whose text starts
+   `DECIDED:` (the question, the answer taken, one-line reason), plus the ticket's summary line.
+
+**Decisions during a run.** Planning settles every question it can, so a question here is one
+nobody foresaw. Take it yourself only when **all** of these hold: it stays inside the spec, the
+ADRs and the ticket's intent; a follow-up run can undo it; it spends no money and touches no
+credential, account or data that cannot be restored; it publishes nothing; and it is not a close
+call between options with very different consequences. Otherwise it is the owner's call: never
+guess it, and never stop the whole run for it.
 10. Failed worktree → **retain it**, do not delete. Note it in the final summary as needing
    manual `/prune` once the user has inspected it.
 11. **Merged worktree → tear it down NOW, before the next ticket starts.** Kill its dev server

@@ -176,9 +176,20 @@ def build_note(pk, p):
         out += ["", "## What blocked, and why", ""]
         out += [f"- **{b['run']}:** {b.get('reason') or 'no reason recorded'}" for b in blocked]
         out += [f"- **{w}:** waits on a blocked run and did not start." for w in waiting]
-    if pk["leftovers"]:
+    decided = [x for x in pk["leftovers"] if x.get("source") == "decision"]
+    rest = [x for x in pk["leftovers"] if x.get("source") != "decision"]
+    if decided:
+        out += ["", "## Decided without you", "",
+                "Calls the runs were confident to make on their own: inside the spec, reversible by a follow-up run, "
+                "no money, credentials or publishing. Reverse any of them with a follow-up run.", ""]
+        out += [f"- **{x.get('run')}:** {x['text']}" for x in decided]
+    asked = [g for g in p.get("gates", []) if g.get("runtime")]
+    if asked:
+        out += ["", "## What you were asked during the run", ""]
+        out += [f"- **{g['before'][0]}, {g.get('ticket')}:** {g['status']}" for g in asked]
+    if rest:
         out += ["", "## Leftovers", ""] + [f"- {x['text']}" + (f" (for run {x['to']})" if x.get("to") not in (None, "closing") else "")
-                                           for x in pk["leftovers"]]
+                                           for x in rest]
     out += ["", "## Migrations now on the local default branch", ""]
     out += [f"- **{x['name']}:** " + (", ".join(f"`{m}`" for m in x["migrations"]) or "none") for x in plan] or ["None."]
     held = [x for x in plan if not x["ok"]]

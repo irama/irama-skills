@@ -20,7 +20,12 @@ A job that needs more than one `/driver` run is sequenced by hand today. The own
 - **Supervisor:** `attempt.py`, the small wrapper that starts and watches every attempt. It writes the attempt record before and after the `claude -p` process it owns.
 - **Loop:** the conductor's launchd-ticked script. It reads files and decides which attempt to start next. It never calls a model itself.
 - **Wave:** the set of runs whose prerequisites have all landed at a given moment. Computed each tick, never stored.
-- **Human gate:** a programme step that waits for the owner's answer to a brief.
+- **Human gate:** a programme step that waits for the owner's answer to a brief. Planning plans none
+  (`/to-conductor` settles every question up front); the loop creates one at run time for each **ask**.
+- **Ask:** a decision a run met that fails the driver's confidence test. The run writes a brief to
+  `<run-dir>/asks/<name>.html`, blocks that ticket and finishes the rest; the loop turns it into an
+  attended gate before the run, delivers it at once, and resumes the run when it is answered. A
+  confident call comes back as a `DECIDED:` finding, listed in the closing brief.
 
 ## Decisions (from the brief)
 
