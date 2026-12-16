@@ -570,7 +570,7 @@ class Gates(Base):
         p = self.drive(self.done)
         b = self.rn(p, "build")
         self.assertEqual(json.loads((Path(b["run_dir"]) / "programme-run.json").read_text())["tickets"],
-                         [str(folder / "01-a.md"), str(folder / "02-b.md")])
+                         ["docs/plans/x/issues/01-a.md", "docs/plans/x/issues/02-b.md"], "relative to the repo")
 
     def test_empty_ticket_folder_raises_needs_and_never_starts(self):
         (self.fx.repo / "empty").mkdir()
@@ -583,6 +583,17 @@ class Gates(Base):
         self.assertIn("no .md tickets", ev[0].get("detail") or "")
         L.tick()
         self.assertEqual(len([e for e in self.prog()["events"] if e["kind"] == "needs"]), 1, "one event, not one per tick")
+
+    def test_run_with_an_open_event_waits_even_when_its_tickets_appear(self):
+        folder = self.fx.repo / "later"
+        self.init([("build", [str(folder)], [])])
+        L.tick()  # empty folder: a needs event is raised
+        folder.mkdir()
+        (folder / "01-a.md").write_text("t")
+        p = self.prog()
+        self.assertTrue(any(e["kind"] == "needs" and e["status"] != "decided" for e in p["events"]))
+        L.start_runs("prog", p, None)
+        self.assertEqual(self.rn(self.prog(), "build")["status"], "waiting", "no start beside an open event")
 
     def test_missing_ticket_folder_counts_as_empty(self):
         self.init([("build", ["docs/plans/never-written/issues"], [])])

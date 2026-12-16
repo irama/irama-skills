@@ -611,9 +611,19 @@ def run_dir_for(r):
     return str(Path(r["repo"]) / ".scratch" / "driver-runs" / rid)
 
 
+def _repo_rel(f, repo):
+    """The driver reads a local ticket as a path inside the repo (it checks it with `git show
+    <default>:<path>` and edits it in the run's own worktree), so a file under the repo is given
+    relative to it. A file outside the repo keeps its absolute path."""
+    try:
+        return str(Path(f).resolve().relative_to(Path(repo).resolve()))
+    except ValueError:
+        return str(f)
+
+
 def resolve_tickets(r):
     """A ticket entry that names a folder (absolute, or relative to the run's repo) becomes the
-    folder's `*.md` files, sorted, read when the run starts. A local path not ending `.md` is a
+    folder's `*.md` files, sorted and relative to the repo, read when the run starts. A local path not ending `.md` is a
     folder even when missing (then empty). An earlier run in the programme (a plan
     run) can then write the tickets a later run builds. Returns (tickets, empty folders)."""
     out, empty = [], []
@@ -624,7 +634,7 @@ def resolve_tickets(r):
         # a local path that is not a .md file names a folder, even when it is missing: git keeps no
         # empty folder, so a plan run that wrote no tickets leaves no folder behind
         if local and (cand.is_dir() or not t_.endswith(".md")):
-            files = sorted(str(f) for f in cand.glob("*.md") if f.is_file()) if cand.is_dir() else []
+            files = sorted(_repo_rel(f, r["repo"]) for f in cand.glob("*.md") if f.is_file()) if cand.is_dir() else []
             if not files:
                 empty.append(str(cand))
             out += files
@@ -646,6 +656,8 @@ def start_runs(pid, p, root):
         if any(a["status"] in LIVE or not A.child_gone(a.get("child")) for a in prior):
             log(f"{pid}: {r['id']}: an earlier attempt's process still lives; no resume yet")
             continue
+        if any(e.get("run") == r["id"] and e["status"] != "decided" for e in p.get("events", [])):
+            continue  # an open event owns this run until it is decided: never start beside it
         tickets, empty = resolve_tickets(r)
         if empty:  # the folder a plan run was to fill is empty: one needs event, never a silent start
             if not any(e.get("run") == r["id"] and e["kind"] == "needs" and e["status"] != "decided"
