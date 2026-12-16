@@ -1097,11 +1097,22 @@ def wave_note(p, n):
     return note + ". Run /conductor status for the reasons"
 
 
+BOARD_ROOT = Path.home() / ".claude" / "state" / "programmes"  # the only root the /wip board reads
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # a 3xx (e.g. a sign-in redirect) raises, so it counts as board down
+
+
 def bubble_link(pid, root):
-    """The programme's card on the /wip board; the programme file when the board is down."""
+    """The programme's card on the /wip board; the programme file when the board is down or
+    the programme lives under a root the board does not read."""
+    if P.state_root(root).resolve() != BOARD_ROOT.resolve():
+        return str(P._paths(root, pid)[0])
     board = urllib.parse.urldefrag(os.environ.get("CONDUCTOR_BOARD_URL") or "http://localhost:3999/wip")[0]
     try:
-        urllib.request.urlopen(board, timeout=2).close()
+        urllib.request.build_opener(_NoRedirect).open(board, timeout=2).close()
         return f"{board}#programme/{urllib.parse.quote(pid, safe='')}"
     except Exception:  # any failure: the probe never blocks the tick
         return str(P._paths(root, pid)[0])

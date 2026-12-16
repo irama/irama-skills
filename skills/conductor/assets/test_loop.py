@@ -451,13 +451,29 @@ class Loop(Base):
         os.environ["CONDUCTOR_BOARD_URL"] = "http://127.0.0.1:9/wip"  # nothing listens: board down
         L.announce("prog", p, None)
         self.assertIn(f"--link {P._paths(None, 'prog')[0]}", log.read_text())
-        srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
-        srv.RequestHandlerClass.do_GET = lambda h: (h.send_response(200), h.end_headers())
+        status = [200]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                h.send_response(status[0])
+                h.send_header("Location", "/login")
+                h.end_headers()
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        board_root = L.BOARD_ROOT
         try:
             os.environ["CONDUCTOR_BOARD_URL"] = f"http://127.0.0.1:{srv.server_port}/wip"
-            self.assertEqual(L.bubble_link("a/b", None), f"{os.environ['CONDUCTOR_BOARD_URL']}#programme/a%2Fb")
+            fallback = str(P._paths(None, "prog")[0])
+            self.assertEqual(L.bubble_link("prog", None), fallback)  # a root the board does not read
+            L.BOARD_ROOT = P.state_root(None)
+            self.assertEqual(L.bubble_link("prog", None), f"{os.environ['CONDUCTOR_BOARD_URL']}#programme/prog")
+            status[0] = 307  # unauthenticated: redirected to sign-in, so the file wins
+            self.assertEqual(L.bubble_link("prog", None), fallback)
         finally:
+            L.BOARD_ROOT = board_root
             srv.shutdown()
             os.environ.pop("CONDUCTOR_BOARD_URL")
 
