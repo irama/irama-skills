@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import time
+import http.server
+import threading
 import unittest
 from pathlib import Path
 
@@ -441,6 +443,39 @@ class Loop(Base):
         L.announce("prog", p, None)
         self.assertEqual(self.prog()["announced"], {"landed": 1, "blocked": 0, "blocked_ids": []})
 
+    def test_announce_links_the_board_card_or_the_file(self):
+        self.init([("a", ["1"], [])])
+        p = self.prog()
+        p["runs"][0]["status"] = "landed"
+        log = self.fx.stub / "xagent.log"
+        os.environ["CONDUCTOR_BOARD_URL"] = "http://127.0.0.1:9/wip"  # nothing listens: board down
+        L.announce("prog", p, None)
+        self.assertIn(f"--link {P._paths(None, 'prog')[0]}", log.read_text())
+        status = [200]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                h.send_response(status[0])
+                h.send_header("Location", "/login")
+                h.end_headers()
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        board_root = L.BOARD_ROOT
+        try:
+            os.environ["CONDUCTOR_BOARD_URL"] = f"http://127.0.0.1:{srv.server_port}/wip"
+            fallback = str(P._paths(None, "prog")[0])
+            self.assertEqual(L.bubble_link("prog", None), fallback)  # a root the board does not read
+            L.BOARD_ROOT = P.state_root(None)
+            self.assertEqual(L.bubble_link("prog", None), f"{os.environ['CONDUCTOR_BOARD_URL']}#programme/prog")
+            status[0] = 307  # unauthenticated: redirected to sign-in, so the file wins
+            self.assertEqual(L.bubble_link("prog", None), fallback)
+        finally:
+            L.BOARD_ROOT = board_root
+            srv.shutdown()
+            os.environ.pop("CONDUCTOR_BOARD_URL")
 
     def test_wave_note_names_runs_that_need_you(self):
         p = {"label": "L", "runs": [{"id": "a", "status": "landed"},

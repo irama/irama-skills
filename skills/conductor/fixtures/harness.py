@@ -29,6 +29,7 @@ class Fixture:
             "HOME": str(self.home), "TMPDIR": str(self.tmp), "CONDUCTOR_STATE_DIR": str(self.root),
             "CONDUCTOR_CLAUDE_BIN": str(STUB_CLAUDE), "CONDUCTOR_HEARTBEAT_S": str(beat),
             "CONDUCTOR_KILL_GRACE_S": "1", "CONDUCTOR_XAGENT": str(self.tmp / "xagent-ask"),
+            "CONDUCTOR_BOARD_URL": "http://127.0.0.1:9/wip",  # a dead port: tests never probe a real board
             "STUB_DIR": str(self.stub), "STUB_SCENARIO": str(self.tmp / "scenario.json"),
             "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
             "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
