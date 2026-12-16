@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import time
+import http.server
+import threading
 import unittest
 from pathlib import Path
 
@@ -441,6 +443,23 @@ class Loop(Base):
         L.announce("prog", p, None)
         self.assertEqual(self.prog()["announced"], {"landed": 1, "blocked": 0, "blocked_ids": []})
 
+    def test_announce_links_the_board_card_or_the_file(self):
+        self.init([("a", ["1"], [])])
+        p = self.prog()
+        p["runs"][0]["status"] = "landed"
+        log = self.fx.stub / "xagent.log"
+        os.environ["CONDUCTOR_BOARD_URL"] = "http://127.0.0.1:9/wip"  # nothing listens: board down
+        L.announce("prog", p, None)
+        self.assertIn(f"--link {P._paths(None, 'prog')[0]}", log.read_text())
+        srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        srv.RequestHandlerClass.do_GET = lambda h: (h.send_response(200), h.end_headers())
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            os.environ["CONDUCTOR_BOARD_URL"] = f"http://127.0.0.1:{srv.server_port}/wip"
+            self.assertEqual(L.bubble_link("a/b", None), f"{os.environ['CONDUCTOR_BOARD_URL']}#programme/a%2Fb")
+        finally:
+            srv.shutdown()
+            os.environ.pop("CONDUCTOR_BOARD_URL")
 
     def test_wave_note_names_runs_that_need_you(self):
         p = {"label": "L", "runs": [{"id": "a", "status": "landed"},

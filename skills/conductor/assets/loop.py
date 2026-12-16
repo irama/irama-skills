@@ -57,6 +57,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1095,6 +1097,16 @@ def wave_note(p, n):
     return note + ". Run /conductor status for the reasons"
 
 
+def bubble_link(pid, root):
+    """The programme's card on the /wip board; the programme file when the board is down."""
+    board = urllib.parse.urldefrag(os.environ.get("CONDUCTOR_BOARD_URL") or "http://localhost:3999/wip")[0]
+    try:
+        urllib.request.urlopen(board, timeout=2).close()
+        return f"{board}#programme/{urllib.parse.quote(pid, safe='')}"
+    except Exception:  # any failure: the probe never blocks the tick
+        return str(P._paths(root, pid)[0])
+
+
 def announce(pid, p, root):
     """One Agent X link bubble per wave boundary (a run lands or blocks)."""
     blocked = sorted(r["id"] for r in p["runs"] if r["status"] == "blocked")
@@ -1105,7 +1117,7 @@ def announce(pid, p, root):
     tool = os.environ.get("CONDUCTOR_XAGENT") or str(Path.home() / ".claude" / "bin" / "xagent-ask")
     note = wave_note(p, n)
     try:
-        rc = subprocess.run([tool, "--link", str(P._paths(root, pid)[0]), "--note", note],
+        rc = subprocess.run([tool, "--link", bubble_link(pid, root), "--note", note],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode
     except (OSError, subprocess.SubprocessError) as e:
         rc = type(e).__name__
