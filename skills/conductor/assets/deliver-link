@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""deliver-link: post one finished file to Agent X as a link bubble, once per path.
+
+Usage: deliver-link <absolute path> --note <one line>
+
+The one Agent X route a headless attempt may use (a conductor attempt of any kind, or a background
+/driver run). It runs `xagent-ask --key <hash> --link <path> --note <line>` and nothing else: no
+other flag passes through, so it can deliver but never ask. A headless ask comes back answered (spike C4); a
+link bubble asks nothing, waits for nothing and approves nothing.
+
+Idempotent per path. The bubble is keyed (`--key`, a hash of the programme id and the path), so a
+retry after a crash between the post and the ledger write replaces the bubble in place. The ledger
+is <programme-dir>/deliveries/posted.json when $CONDUCTOR_PROGRAMME is set, else <state root>/deliveries-posted.json. A path already in the ledger is not posted again.
+The tool is $CONDUCTOR_XAGENT, else ~/.claude/bin/xagent-ask.
+Exit 0 posted (or posted before), 1 the post failed or was refused, 2 bad usage.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import programme as P  # noqa: E402
+
+
+def ledger():
+    pid = os.environ.get("CONDUCTOR_PROGRAMME")
+    if pid:
+        return P._paths(None, pid)[0] / P.DELIVERIES / P.POSTED
+    return P.state_root() / "deliveries-posted.json"
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="deliver-link", allow_abbrev=False)
+    ap.add_argument("path")
+    ap.add_argument("--note", required=True)
+    a = ap.parse_args(argv)
+    path, note = os.path.abspath(a.path), " ".join(a.note.split())
+    if not os.path.isabs(a.path) or not os.path.isfile(path):
+        print(f"refused: {a.path} is not an absolute path to a file", file=sys.stderr)
+        return 1
+    if not note:
+        print("refused: --note is empty", file=sys.stderr)
+        return 1
+    try:
+        f = ledger()
+    except P.Refused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two attempts never post the same path twice
+        seen = json.loads(f.read_text()) if f.exists() else {}
+        if path in seen:
+            print(f"already posted {path}")
+            return 0
+        tool = os.environ.get("CONDUCTOR_XAGENT") or str(Path.home() / ".claude" / "bin" / "xagent-ask")
+        try:
+            key = "cd-" + hashlib.sha256(f"{os.environ.get('CONDUCTOR_PROGRAMME', '')}\0{path}".encode()).hexdigest()[:32]
+            rc = subprocess.run([tool, f"--key={key}", f"--link={path}", f"--note={note}"], stdin=subprocess.DEVNULL,
+                                timeout=60).returncode
+        except (OSError, subprocess.SubprocessError) as e:
+            rc = type(e).__name__
+        if rc != 0:
+            print(f"refused: {tool} failed ({rc})", file=sys.stderr)
+            return 1
+        seen[path] = {"note": note, "at": int(time.time())}
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(seen, indent=2))
+        os.replace(tmp, f)
+    print(f"posted {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

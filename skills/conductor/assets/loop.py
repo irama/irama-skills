@@ -29,6 +29,10 @@ an answer. A listener that dies sooner is retried, 3 tries in all, then the gate
 `before` runs are blocked. A listener that exits later with no answer file (the 12 h timeout)
 raises a `gate-expired` event, decided by the loop itself, and the gate is delivered again; the
 third expiry fails the gate the same way. CONDUCTOR_BRIEF_DELIVER overrides the tool's path.
+An answer is read before it releases anything: the same write that marks a planned gate `answered`
+raises a `gate-answered` event, and the gate's `before` runs wait until an exception attempt has
+decided it (`proceed`; `deliver` an artefact the answers ask for, through deliver-link; `hold` a run
+the answers defer). A held run starts only after `programme.py release`.
 
 Runtime asks: planning answers every question it can, so a programme plans no gates. A decision
 that comes up during a run and that the run is not confident to take is written by the run as a
@@ -284,6 +288,9 @@ def op_gate(p, a):
     P.op_set(p, {"target": g["id"], "status": to})
     if to == "answered":
         g["answer"] = a["detail"]
+        if not g.get("runtime"):  # a runtime ask's own run reads its answer when it resumes
+            P.op_event(p, {"kind": "gate-answered", "run": None, "detail": a["detail"]})
+            p["events"][-1]["gate"] = g["id"]
     return p
 
 
@@ -671,7 +678,10 @@ def deps_landed(p, r):
 
 
 def gates_open(p, r):
-    return all(g["status"] == "answered" for g in p.get("gates", []) if r["id"] in g.get("before", []))
+    """Every gate before the run is answered, and its gate-answered event (if any) is decided."""
+    unread = {e.get("gate") for e in p.get("events", []) if e["kind"] == "gate-answered" and e["status"] != "decided"}
+    return all(g["status"] == "answered" and g["id"] not in unread
+               for g in p.get("gates", []) if r["id"] in g.get("before", []))
 
 
 def stuck(p, r, seen=None):
@@ -731,7 +741,7 @@ def resolve_tickets(r):
 def start_runs(pid, p, root):
     machine, per, _ = live_load(root)
     for r in p["runs"]:
-        if r["status"] != "waiting" or not deps_landed(p, r) or not gates_open(p, r):
+        if r["status"] != "waiting" or r.get("held") or not deps_landed(p, r) or not gates_open(p, r):
             continue
         name = repo_name(r["repo"])
         if machine >= MAX_MACHINE or per.get(name, 0) >= MAX_REPO:
@@ -912,7 +922,29 @@ def land_next(pid, p, root):
 
 SHOW = {"resume": "resume", "retry-land": "retry-land", "block": "block <reason>",
         "leftover": "leftover <text> --to <run-id|closing>", "reorder": "reorder",
-        "abandon-leases": "abandon-leases <run-id>", "close-out-done": "close-out-done"}
+        "abandon-leases": "abandon-leases <run-id>", "close-out-done": "close-out-done",
+        "proceed": "proceed", "deliver": "deliver <abs path> --note <line>", "hold": "hold <run-id> <reason>"}
+
+
+def read_answers(g):
+    """The gate's saved responses as a JSON object, or None while they cannot be read."""
+    try:
+        answers = json.loads(Path(g.get("answer") or "").read_text())
+    except (OSError, ValueError):
+        return None
+    return answers if isinstance(answers, dict) else None
+
+
+def unreadable_answers(pid, p, e):
+    """A gate-answered event whose answers do not parse stays pending: no attempt decides it
+    blind, so the gate's runs keep waiting. Logged every tick until the file reads."""
+    if e["kind"] != "gate-answered":
+        return False
+    g = next((x for x in p["gates"] if x["id"] == e.get("gate")), None)
+    if g is not None and read_answers(g) is not None:
+        return False
+    log(f"{pid}: event {e['id']} waits: gate {e.get('gate')} answers unreadable at {g and g.get('answer')}")
+    return True
 
 
 def packet_for(p, e, pdir):
@@ -923,7 +955,18 @@ def packet_for(p, e, pdir):
         lands = r["attempts"]["land"]
         if lands:
             paths["land_log"] = str(pdir / "attempts" / f"{lands[-1]}.log")
-    return {"programme": {"id": p["id"], "label": p["label"], "status": p["status"],
+    extra = {}
+    if e["kind"] == "gate-answered":  # the answers ride in the packet: the brief sits outside the allowed paths
+        g = next(x for x in p["gates"] if x["id"] == e.get("gate"))
+        out = pdir / P.DELIVERIES
+        out.mkdir(parents=True, exist_ok=True)
+        paths["deliveries"] = str(out)
+        answers = read_answers(g)
+        if answers is None:  # the file changed after unreadable_answers checked it: wait, never start blind
+            raise P.Refused(f"gate {g['id']} answers unreadable; event waits")
+        extra ={"gate": {"id": g["id"], "brief": g.get("brief"), "before": g["before"], "after": g["after"]},
+                 "answers": answers, "deliver_link": str(HERE / "deliver-link")}
+    return {**extra, "programme": {"id": p["id"], "label": p["label"], "status": p["status"],
                           "land_order": p["land_order"],
                           "runs": [{"id": x["id"], "status": x["status"], "depends_on": x["depends_on"]}
                                    for x in p["runs"]]},
@@ -934,7 +977,8 @@ def packet_for(p, e, pdir):
 def start_event(pid, p, root):
     if any(e["status"] == "running" for e in p["events"]):
         return p
-    pending = [e for e in p["events"] if e["status"] == "pending" and e["kind"] != "gate-expired"]
+    pending = [e for e in p["events"] if e["status"] == "pending" and e["kind"] != "gate-expired"
+               and not unreadable_answers(pid, p, e)]
     if not pending:
         return p
     e = min(pending, key=lambda x: x["id"])
@@ -960,8 +1004,12 @@ def start_event(pid, p, root):
         spawn(pid, rec["id"], root)
         log(f"{pid}: event {e['id']} ({e['kind']}) -> {rec['kind']} attempt {rec['id']}")
     else:
-        log(f"{pid}: event {e['id']} ({e['kind']}): exception cap reached, run {e.get('run')} blocked")
+        log(f"{pid}: event {e['id']} ({e['kind']}): exception cap reached, decided {_event_decision(p, e['id'])}")
     return p
+
+
+def _event_decision(p, eid):
+    return next((x.get("decision") for x in p["events"] if x["id"] == eid), None)
 
 
 def local_branch(ref):

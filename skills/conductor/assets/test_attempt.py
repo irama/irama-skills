@@ -2,6 +2,7 @@
 """Tests for attempt.py. A stub `claude` on a temp PATH stands in for the model; the state
 root, HOME and every repo are temp dirs. Run: python3 test_attempt.py"""
 
+import fnmatch
 import json
 import os
 import shutil
@@ -280,6 +281,34 @@ class DenyList(Base):
     PUSH8 = ["Bash(git push)", "Bash(git push *)", "Bash(git * push)", "Bash(git * push *)",
              "Bash(rtk git push)", "Bash(rtk git push *)", "Bash(rtk git * push)", "Bash(rtk git * push *)"]
 
+    @staticmethod
+    def denied(rules, cmd):
+        """Does a Bash(...) rule match the command? (fnmatch stands in for Claude Code's matcher)"""
+        return any(fnmatch.fnmatchcase(cmd, r[5:-1]) for r in rules if r.startswith("Bash("))
+
+    def test_deliver_link_posts_a_link_once_and_passes_no_other_flag(self):
+        xa, log = self.tmp / "xagent-ask", self.tmp / "xagent.log"
+        xa.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+        xa.chmod(0o755)
+        out = self.pdir / "deliveries" / "h.md"
+        out.parent.mkdir()
+        out.write_text("# Handoff\n")
+        tool = [str(Path(A.__file__).parent / "deliver-link")]
+        env = {**os.environ, "CONDUCTOR_XAGENT": str(xa), "CONDUCTOR_PROGRAMME": "prog"}
+        run = lambda *a: subprocess.run(tool + list(a), env=env, capture_output=True, text=True).returncode
+        self.assertEqual(run(str(out), "--note", "x", "--question", "q"), 2, "an ask flag never passes")
+        self.assertEqual(run("h.md", "--note", "x"), 1, "a relative path is refused")
+        self.assertEqual((run(str(out), "--note", "Handoff"), run(str(out), "--note", "Handoff")), (0, 0))
+        [line] = log.read_text().splitlines()
+        key, rest = line.split(" ", 1)
+        self.assertEqual(rest, f"--link={out} --note=Handoff")
+        self.assertRegex(key, r"^--key=cd-[0-9a-f]{32}$")  # xagent-ask's --key charset and length
+        self.assertIn(str(out), json.loads((out.parent / "posted.json").read_text()))
+        # a crash after the post loses the ledger entry: the retry reuses the key, so the bubble is replaced
+        (out.parent / "posted.json").unlink()
+        self.assertEqual(run(str(out), "--note", "Handoff"), 0)
+        self.assertEqual(log.read_text().splitlines(), [line, line])
+
     def test_deny_list_reaches_the_command_line_per_kind(self):
         (self.pdir / "events").mkdir()
         pk = self.pdir / "events" / "1.json"
@@ -301,6 +330,12 @@ class DenyList(Base):
             self.assertEqual("Skill(merge)" in deny, kind != "landing", kind)
             self.assertEqual("Bash(*driver_state.py land *)" in deny, kind in ("exception", "close-out"))
             self.assertEqual("Bash(*xagent-ask*)" in deny, kind != "close-out")
+            self.assertEqual(argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")], A.allow_list())
+            if kind != "close-out":  # deliver, never ask: the wrapper passes every deny rule, an ask does not
+                self.assertFalse(self.denied(deny, f"python3 {Path(A.__file__).parent}/deliver-link /tmp/h.md --note done"), kind)
+                self.assertTrue(self.denied(A.allow_list(), f"{Path(A.__file__).parent}/deliver-link /tmp/h.md --note done"), kind)
+                for ask in ("~/.claude/bin/xagent-ask --question q --choice a", "brief-deliver /tmp/b.html"):
+                    self.assertTrue(self.denied(deny, ask), (kind, ask))
             self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
             if kind == "landing":  # C2 cwd from state.json, C3 and C8 in the landing rules
                 self.assertEqual(os.path.realpath((self.stub / "pwd").read_text().strip()),

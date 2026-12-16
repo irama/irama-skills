@@ -8,6 +8,7 @@ the scenario's "brief" list (the last mode repeats):
   notice   live a while, print a background-task style notice, exit 0, write no answer file
   expire   live a while, print the 12-hour timeout line, exit 2
   answer   live a while, write <stem>.responses.json beside the brief, exit 0
+  garbled  as answer, but the file is not JSON (a half-written or corrupt save)
 "A while" is three times CONDUCTOR_GATE_ALIVE_S, so the loop sees the listener alive first.
 """
 import json
@@ -38,5 +39,5 @@ if mode == "expire":
     print(f"timed out after 12.0h with no answers for {brief.name}", flush=True)
     sys.exit(2)
 out = brief.with_name(brief.stem + ".responses.json")
-out.write_text(json.dumps({"answers": {"q1": "approve"}}))
+out.write_text("{not json" if mode == "garbled" else json.dumps({"answers": {"q1": "approve"}}))
 print(out, flush=True)
