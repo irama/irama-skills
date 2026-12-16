@@ -3,6 +3,8 @@
 the stub `claude` in ../fixtures; every repo, HOME and state root is a temp dir. Time is
 compressed: the supervisor's 60 s heartbeat is 0.05 s here. Run: python3 test_loop.py"""
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -618,6 +620,103 @@ class Gates(Base):
         p = {"runs": [{"id": "b", "status": "waiting"}, {"id": "c", "status": "waiting", "depends_on": ["b"]}],
              "gates": [{"id": "g", "status": "failed", "after": [], "before": ["b"]}]}
         self.assertTrue(L.stuck(p, p["runs"][0]) and L.stuck(p, p["runs"][1]))
+
+    def answered_events(self, p):
+        return [e for e in p["events"] if e["kind"] == "gate-answered"]
+
+    def test_answer_is_read_before_release_and_proceed_releases(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["answer"])
+        p = self.drive(self.done)
+        [e] = self.answered_events(p)
+        self.assertEqual((e["gate"], e["decision"]), ("g", "proceed"))
+        a = self.rn(p, "a")
+        self.assertEqual(a["status"], "landed")
+        run_rev = self.first_rev(lambda s: self.rn(s, "a")["status"] == "running")
+        decided = self.first_rev(lambda s: any(x["kind"] == "gate-answered" and x["status"] == "decided"
+                                               for x in s["events"]))
+        self.assertLess(decided, run_rev, "the run starts only after the answer is decided")
+        pk = json.loads((self.fx.root / "prog" / "events" / f"{e['id']}.json").read_text())
+        self.assertEqual(pk["answers"], {"answers": {"q1": "approve"}})
+        self.assertEqual(pk["decisions"], ["proceed", "deliver <abs path> --note <line>", "hold <run-id> <reason>"])
+
+    def test_deliver_posts_once_across_ticks(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["answer"])
+        self.fx.scenario({"brief": ["answer"], "decide": {"gate-answered": "deliver-twice"}})
+        p = self.drive(self.done)
+        [e] = self.answered_events(p)
+        out = str(self.fx.root / "prog" / "deliveries" / "handoff.md")
+        self.assertEqual((e["decision"], e["tries"], e["deliveries"]),
+                         ("proceed", 2, [{"path": out, "note": "Handoff for the gate"}]))
+        posts = [x for x in (self.fx.stub / "xagent.log").read_text().splitlines() if out in x]
+        self.assertEqual([x.split(" ", 1)[1] for x in posts], [f"--link={out} --note=Handoff for the gate"],
+                         "posted once, never asked")
+        self.assertEqual(self.rn(p, "a")["status"], "landed")
+
+    def test_hold_blocks_until_release(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["answer"])
+        self.fx.scenario({"brief": ["answer"], "decide": {"gate-answered": "deliver+hold"}})
+        p = self.drive(lambda p: any(e.get("decision") == "proceed" for e in self.answered_events(p)))
+        for _ in range(5):
+            L.tick()
+            time.sleep(0.1)
+        p = self.prog()
+        a = self.rn(p, "a")
+        self.assertEqual((a["status"], a["held"]), ("waiting", {"g": "stub: the answer defers this run's decision"}))
+        self.assertNotIn("run", self.kinds(p, "a"), "a held run never starts")
+        self.assertFalse(any(e["kind"] == "close-out" for e in p["events"]), "a held run is not stuck")
+        self.assertIn("a held by gate g: stub: the answer defers", P.render(p))
+        self.assertEqual(P.main(["release", "prog", "a"]), 0)
+        self.assertEqual(P.main(["release", "prog", "a"]), 1, "release refuses a run that is not held")
+        p = self.drive(self.done)
+        self.assertEqual(self.rn(p, "a")["status"], "landed")
+
+    def test_undecided_answer_is_held_at_the_cap(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["answer"])
+        self.fx.scenario({"brief": ["answer"], "decide": {"gate-answered": "none"}})
+        p = self.drive(lambda p: any(e["status"] == "decided" for e in self.answered_events(p)))
+        [e] = self.answered_events(p)
+        self.assertEqual((e["decision"], e["tries"]), ("hold", P.EXCEPTION_CAP + 1))
+        self.assertIn("undecided", self.rn(p, "a")["held"]["g"])
+
+    def test_two_gates_hold_one_run_and_release_one_leaves_it_held(self):
+        p = {"runs": [{"id": "a", "status": "waiting"}], "gates": [],
+             "events": [{"id": 1, "kind": "gate-answered", "gate": "g1", "status": "running"},
+                        {"id": 2, "kind": "gate-answered", "gate": "g2", "status": "running"}]}
+        P.op_decide(p, {"event": 1, "decision": "hold", "target": "a", "reason": "pick a colour"})
+        P.op_decide(p, {"event": 2, "decision": "hold", "target": "a", "reason": "pick a font"})
+        self.assertEqual(p["runs"][0]["held"], {"g1": "pick a colour", "g2": "pick a font"})
+        P.op_release(p, {"run": "a", "gate": "g1"})
+        self.assertEqual(p["runs"][0]["held"], {"g2": "pick a font"}, "the other gate's hold stays")
+        with self.assertRaises(P.Refused):
+            P.op_release(p, {"run": "a", "gate": "g1"})
+        P.op_release(p, {"run": "a"})
+        self.assertNotIn("held", p["runs"][0])
+
+    def test_unreadable_answers_leave_the_event_pending(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["garbled"])
+        p = self.drive(lambda p: self.gate(p)["status"] == "answered")
+        for _ in range(5):
+            L.tick()
+            time.sleep(0.05)
+        p = self.prog()
+        [e] = self.answered_events(p)
+        self.assertEqual((e["status"], e.get("tries", 0)), ("pending", 0), "no attempt decides it blind")
+        self.assertFalse(any(x["kind"] == "exception" for x in p.get("attempts", {}).values()))
+        self.assertEqual(self.rn(p, "a")["status"], "waiting")
+        self.answer.write_text(json.dumps({"answers": {"q1": "approve"}}))  # the file reads now
+        p = self.drive(self.done)
+        self.assertEqual((self.answered_events(p)[0]["decision"], self.rn(p, "a")["status"]), ("proceed", "landed"))
+
+    def test_deliver_refuses_a_path_never_posted(self):
+        self.init_gate([("a", ["1"], [])], [], ["a"], ["answer"])
+        self.fx.scenario({"brief": ["answer"], "decide": {"gate-answered": "none"}})
+        p = self.drive(lambda p: any(e["status"] == "running" for e in self.answered_events(p)))
+        eid = self.answered_events(p)[0]["id"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = P.main(["decide", "prog", str(eid), "deliver", str(self.brief), "--note", "x"])
+        self.assertEqual(rc, 1)
+        self.assertIn("was not posted", err.getvalue())
 
 
 class Asks(Base):

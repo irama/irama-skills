@@ -24,6 +24,10 @@ Usage:
         resume | retry-land | block <reason> | leftover <text> --to <run-id|closing>
         reorder [--depends-on run=a,b ...] [--land-order a,b,c] | abandon-leases <run-id>
         close-out-done   (close-out events only: the event is decided, the programme `done`)
+        gate-answered events only: deliver <abs path> --note <line> | hold <run-id> <reason>
+        (both leave the event running, so they combine) | proceed (decides it)
+    programme.py release <id> <run-id> [--gate <gate-id>]   (drop every hold on the run, or only that
+        gate's; a run held by gate-answered `hold`s starts once no hold is left)
     programme.py --selftest
 
 Other conductor scripts (attempt.py, loop.py) import transact() and add their
@@ -48,7 +52,7 @@ import time
 from pathlib import Path
 
 EXCEPTION_KINDS = ("stall", "land-failed", "needs", "needs-judgement", "gate-expired")
-EVENT_KINDS = EXCEPTION_KINDS + ("close-out",)
+EVENT_KINDS = EXCEPTION_KINDS + ("close-out", "gate-answered")
 EXCEPTION_CAP = 2  # spec Thresholds: at most 2 per run per kind; the third blocks the run
 
 # planned: made by `init`, dormant (the loop ignores it) until `/conductor <id>` activates it.
@@ -70,6 +74,8 @@ GATE_STATUS = {"waiting": {"delivering", "failed"},  # failed: an `after` run ca
                "answered": set(), "failed": set()}
 EVENT_STATUS = {"pending": {"running"}, "running": {"pending", "decided"}, "decided": set()}
 RUN_FIELDS = {"run_dir", "branch", "landed_sha"}
+DELIVERIES = "deliveries"  # <programme-dir>/deliveries/: what a gate-answered attempt builds and posts
+POSTED = "posted.json"  # deliver-link's ledger in that folder: {abs path: {"note", "at"}}
 GATE_FIELDS = {"brief"}
 
 
@@ -260,6 +266,16 @@ def op_set(p, a):
         if status == "running" and e["status"] == "pending":
             if any(x["status"] == "running" for x in p["events"]):
                 raise Refused("another event is already running")
+            if e["kind"] == "gate-answered":  # no run to count against: the event counts its own tries
+                e["tries"] = e.get("tries", 0) + 1
+                if e["tries"] > EXCEPTION_CAP:  # unread answers must not release work: hold it for a person
+                    why = f"gate {e.get('gate')} answered, but {EXCEPTION_CAP} attempts left it undecided"
+                    for rid in _gate_of(p, e)["before"]:
+                        if _run(p, rid)["status"] == "waiting":
+                            _run(p, rid).setdefault("held", {})[e.get("gate")] = why
+                    e.update(status="decided", decision="hold", reason=why)
+                    p["_capped"] = True
+                    return p
             if e["kind"] in EXCEPTION_KINDS and e.get("run"):
                 r = _run(p, e["run"])
                 counts = r["attempts"]["exception"]
@@ -313,10 +329,19 @@ def op_event(p, a):
     return p
 
 
+def _gate_of(p, e):
+    g = next((x for x in p.get("gates", []) if x["id"] == e.get("gate")), None)
+    if g is None:
+        raise Refused(f"event {e['id']} names unknown gate {e.get('gate')!r}")
+    return g
+
+
 def allowed_decisions(p, e):
     """The decisions valid for this event kind and its run's current state (spec G)."""
     if e["kind"] == "close-out":
         return ["close-out-done"]
+    if e["kind"] == "gate-answered":
+        return ["proceed", "deliver", "hold"]
     r = next((x for x in p["runs"] if x["id"] == e.get("run")), None)
     if r is None:
         return ["leftover", "reorder", "abandon-leases"]
@@ -345,6 +370,20 @@ def op_decide(p, a):
         raise Refused(f"{d} needs an event with a run")
     if d != "close-out-done" and e["kind"] == "close-out":
         raise Refused("a close-out event takes only close-out-done")
+    if d == "deliver":  # recorded, the event stays running: deliver and hold combine, proceed ends it
+        if not (isinstance(a.get("path"), str) and os.path.isabs(a["path"]) and a.get("note")):
+            raise Refused("deliver needs an absolute path and --note")
+        if a["path"] not in [x["path"] for x in e.get("deliveries", [])]:
+            e.setdefault("deliveries", []).append({"path": a["path"], "note": a["note"]})
+        return p
+    if d == "hold":
+        t = _run(p, a.get("target"))
+        if t["status"] != "waiting":
+            raise Refused(f"hold: run {t['id']} is {t['status']}, not waiting")
+        if not a.get("reason"):
+            raise Refused("hold needs a reason")
+        t.setdefault("held", {})[e.get("gate")] = a["reason"]  # one hold per gate: a release of one leaves the rest
+        return p
     if d == "resume":
         if r["status"] not in ("running", "blocked", "waiting"):
             raise Refused(f"resume: run {r['id']} is {r['status']}")
@@ -380,6 +419,8 @@ def op_decide(p, a):
         if t["status"] == "running":  # a dead run would stay running forever: block it, so close-out fires
             _move(RUN_STATUS, f"run {t['id']}", t["status"], "blocked")
             t["status"], t["blocked_reason"] = "blocked", "abandoned, leases released"
+    elif d == "proceed":
+        pass  # the gate's runs start as today, except any run a `hold` on this event kept back
     elif d == "close-out-done":
         if e["kind"] != "close-out":
             raise Refused(f"close-out-done: event {e['id']} is {e['kind']}, not close-out")
@@ -391,7 +432,23 @@ def op_decide(p, a):
     return p
 
 
-OPS = {"init": op_init, "activate": op_activate, "set": op_set, "event": op_event, "decide": op_decide}
+def op_release(p, a):
+    """Release every hold on the run, or only the named gate's. The run starts once none is left."""
+    r = _run(p, a["run"])
+    held, gate = r.get("held") or {}, a.get("gate")
+    if gate is not None and gate not in held:
+        raise Refused(f"run {r['id']} has no hold from gate {gate}")
+    if not held:
+        raise Refused(f"run {r['id']} is not held")
+    for g in [gate] if gate is not None else list(held):
+        del held[g]
+    if not held:
+        r.pop("held")
+    return p
+
+
+OPS = {"init": op_init, "activate": op_activate, "set": op_set, "event": op_event, "decide": op_decide,
+       "release": op_release}
 
 
 # ---------- storage ----------
@@ -536,6 +593,9 @@ def render(p):
     for r in p["runs"]:
         if r.get("blocked_reason") and r["status"] == "blocked":
             out.append(f"  {r['id']} blocked: {r['blocked_reason']}")
+        for gid, why in (r.get("held") or {}).items():
+            out.append(f"  {r['id']} held by gate {gid}: {why}"
+                       f" (release: programme.py release {p['id']} {r['id']} --gate {gid})")
     if p["gates"]:
         out += ["", "GATES"]
         out += [f"  {g['id']}: {g['status']} (tries {g['tries']}), after {', '.join(g['after']) or '-'},"
@@ -573,8 +633,10 @@ def main(argv):
     s = sub.add_parser("event"); s.add_argument("id"); s.add_argument("kind")
     s.add_argument("--run"); s.add_argument("--detail")
     s = sub.add_parser("decide"); s.add_argument("id"); s.add_argument("event"); s.add_argument("decision")
-    s.add_argument("arg", nargs="?"); s.add_argument("--to")
+    s.add_argument("arg", nargs="?"); s.add_argument("arg2", nargs="?"); s.add_argument("--to")
+    s.add_argument("--note")
     s.add_argument("--depends-on", action="append"); s.add_argument("--land-order")
+    s = sub.add_parser("release"); s.add_argument("id"); s.add_argument("run"); s.add_argument("--gate")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
@@ -613,6 +675,14 @@ def main(argv):
                 args.update(text=a.arg, to=a.to)
             elif a.decision == "abandon-leases":
                 args["target"] = a.arg
+            elif a.decision == "hold":
+                args.update(target=a.arg, reason=a.arg2)
+            elif a.decision == "deliver":  # only a path deliver-link has posted counts as delivered
+                path = os.path.abspath(a.arg or "")
+                posted = _paths(a.root, a.id)[0] / DELIVERIES / POSTED
+                if path not in (json.loads(posted.read_text()) if posted.exists() else {}):
+                    raise Refused(f"deliver: {path} was not posted; run deliver-link on it first")
+                args.update(path=path, note=a.note)
             elif a.decision == "reorder":
                 deps = {}
                 for spec in a.depends_on or []:
@@ -622,6 +692,10 @@ def main(argv):
                 args["land_order"] = a.land_order.split(",") if a.land_order else None
             p = transact(a.id, "decide", args, a.root)
             print(f"decided {a.event}: {a.decision}, rev {p['rev']}")
+        elif a.cmd == "release":
+            p = transact(a.id, "release", {"run": a.run, "gate": a.gate}, a.root)
+            left = ", ".join(_run(p, a.run).get("held") or {})
+            print(f"released {a.run}" + (f", still held by gate {left}" if left else "") + f", rev {p['rev']}")
     except Refused as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1

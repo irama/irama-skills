@@ -32,7 +32,9 @@ written, except for the overrides in this section. Without `--background`, skip 
 
 **The run never asks and never ships.** Do not call `AskUserQuestion`, `xagent-ask`,
 `brief-deliver` or any Agent X route. Do not post options, a done bubble, a closing note or nav
-actions, and do not wait for a reply. Never invoke `/merge`, `/push`, `/flush`, `/ship`, `/prune`
+actions, and do not wait for a reply. A finished file for the owner is the one exception:
+post it with `<skill-dir>/../conductor/assets/deliver-link <absolute path> --note "<one line>"` (a
+link bubble, nothing else). Never invoke `/merge`, `/push`, `/flush`, `/ship`, `/prune`
 or `/commit`, never `git push`, and never `driver_state.py land --target <default-branch>`. The
 run stops on `driver/$RUN_ID`. Where the interactive run would ask a question, record it and carry
 on with the tickets it does not block.

@@ -36,13 +36,15 @@ Read the form from the prompt, then follow only that section.
 
 ## Status: `/conductor status [<programme-id>]`
 
-Run `python3 <skill-dir>/assets/conduct.py status [<programme-id>]` and show its output. With no id it prints one line per programme. With an id it prints the programme table (runs, status, dependencies, landed commit, exceptions, gates, open events, leftovers). Read only; change nothing.
+Run `python3 <skill-dir>/assets/conduct.py status [<programme-id>]` and show its output. With no id it prints one line per programme. With an id it prints the programme table (runs, status, dependencies, landed commit, exceptions, gates, open events, leftovers). A run held by a gate answer shows one line per hold (the gate, its reason and the release command). Read only; change nothing.
+
+When the owner asks to release a held run, run `python3 <skill-dir>/assets/programme.py release <programme-id> <run-id>`. That releases every hold on the run. To release one gate's hold only, add `--gate <gate-id>`. The loop starts the run on its next tick once no hold is left.
 
 ## Exception attempt: `--event <packet>`
 
 The loop starts this headless, with nobody to ask. If the packet's event kind is `close-out`, go to Close-out.
 
-**Never land onto the default branch. Never push. Never apply a migration, anywhere.** The attempt's deny list enforces this; do not try to work round it. Never post to Agent X and never call `xagent-ask`, `brief-deliver` or `AskUserQuestion`.
+**Never land onto the default branch. Never push. Never apply a migration, anywhere.** The attempt's deny list enforces this; do not try to work round it. Never ask: never call `xagent-ask`, `brief-deliver` or `AskUserQuestion` (a headless ask comes back answered, spike C4). To deliver a finished file to the owner, run `<skill-dir>/assets/deliver-link <absolute path> --note "<one line>"`. It posts one link bubble, once per path, and passes no other flag.
 
 1. Read the packet (a JSON file). It holds the programme summary, the one `event`, `paths` to read (the run dir, the land log) and `decisions`, the only decisions this event offers.
 2. Read the files in `paths` that bear on the event. Read the run's `finished.json`, the journal tail and the land log. Do not read more than the decision needs.
@@ -56,6 +58,16 @@ The loop starts this headless, with nobody to ask. If the packet's event kind is
 | `leftover <text> --to <run-id or closing>` | A finding is real work for a later run, or a line for the closing brief. Do this alongside the main decision when a run is `landed`. |
 | `reorder` | The dependencies or the land order are wrong. Give the new values. |
 | `abandon-leases <run-id>` | A markdown-tracker run died holding leases. |
+
+A `gate-answered` event comes with the gate (`gate`) and the owner's answers (`answers`) in the packet. The gate's runs wait until you decide it. Read every answer first, then decide:
+
+| Decision | Choose it when |
+|---|---|
+| `deliver <path> --note <line>` | An answer asks for an artefact on the owner's side ("send me a handoff for Claude Design"). Build it in the packet's `paths.deliveries` folder, post it with `deliver-link` (the packet's `deliver_link`), then record it. Refused for a path `deliver-link` has not posted. |
+| `hold <run-id> <reason>` | An answer defers a decision that run needs ("let it work this out"). The run does not start until the owner runs `programme.py release`. Each gate holds a run separately, so another gate's hold on the same run stays until it is released too. The reason says what he must decide. |
+| `proceed` | Always last. It closes the event and the gate's runs start, except a held one. Alone when nothing in the answers asks for an artefact or defers a decision. |
+
+`deliver` and `hold` leave the event open, so they combine: record each, then `proceed`. An attempt that exits before `proceed` is retried, and `deliver-link` posts nothing twice. Answers that cannot be read hold the event back: no attempt starts until the answer file parses. Past the cap the gate's runs are held for the owner.
 
 4. Write it: `python3 <skill-dir>/assets/programme.py decide <programme-id> <event-id> <decision> [args]`. The ids come from the packet. A refusal means the packet was out of date: read the message, choose again once, and if it refuses again stop with no decision.
 5. Exit. Exiting with no `decide` leaves the event pending with this attempt counted, and past the cap the run is blocked. When unsure, `block` with an honest reason is better than a guess.

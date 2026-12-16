@@ -103,6 +103,12 @@ def deny_list(kind):
     return rules
 
 
+def allow_list():
+    """Every model kind may post a finished file as a link bubble through deliver-link (it runs
+    `xagent-ask --link` and passes no other flag). `xagent-ask` and `brief-deliver` stay denied."""
+    return ["Bash(*deliver-link *)"]
+
+
 # ---------- process identity ----------
 
 def lstart(pid):
@@ -507,6 +513,7 @@ def session_argv(a, pid, claude, session_id):
             "--output-format", "json", "--permission-mode", "auto", "--permission-prompts", "none"]
     if a["kind"] == "landing":
         argv += ["--append-system-prompt", landing_rules(pid, a["id"])]
+    argv += ["--allowedTools", *allow_list()]  # deliver, never ask: the wrapper posts a link and nothing else
     return argv + ["--disallowedTools", *deny_list(a["kind"])]  # last: the flag takes every word after it
 
 

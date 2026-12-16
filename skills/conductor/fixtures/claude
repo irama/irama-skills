@@ -15,6 +15,8 @@ Behaviour per run comes from the JSON file $STUB_SCENARIO:
                          "ask": "<ticket>" (write asks/<ticket>.html and block it until its answer file exists),
                          "land": "ok | red | no-review"}},
    "decide": {"<event kind>": "resume | retry-land | block | leftover | abandon-leases | none"}}
+A gate-answered event takes "proceed" (the default) or any of "deliver", "hold", "deliver+hold",
+each ending in proceed; "deliver-twice" delivers and exits undecided on its first session.
 A ticket sleeps only on its first build (a marker file in $STUB_DIR), so a resumed run does not.
 Every session appends one JSON line to $STUB_DIR/sessions.ndjson; every ticket build to builds.ndjson.
 Git always goes through the attempt's shim; the hook wrappers only with STUB_FULL_GUARD=1.
@@ -134,9 +136,36 @@ def land_session():
     return 0
 
 
+def decide(eid, *args):
+    subprocess.run([sys.executable, str(ASSETS / "programme.py"), "decide", PROG, str(eid), *args],
+                   check=True, capture_output=True)
+
+
+def gate_answered_session(pk):
+    e, how = pk["event"], SCEN.get("decide", {}).get("gate-answered", "proceed")
+    if how == "none":
+        return 0
+    if "deliver" in how:
+        out = Path(pk["paths"]["deliveries"]) / "handoff.md"
+        out.write_text("# Handoff\n")
+        subprocess.run([pk["deliver_link"], str(out), "--note", "Handoff for the gate"], check=True,
+                       capture_output=True)
+        decide(e["id"], "deliver", str(out), "--note", "Handoff for the gate")
+        mark = STUB / f"delivered-{e['id']}"
+        if how == "deliver-twice" and not mark.exists():
+            mark.touch()
+            return 0  # exits undecided: the event goes back to pending and a new attempt starts
+    if "hold" in how:
+        decide(e["id"], "hold", pk["gate"]["before"][0], "stub: the answer defers this run's decision")
+    decide(e["id"], "proceed")
+    return 0
+
+
 def event_session(packet):
     pk = json.loads(Path(packet).read_text())
     e = pk["event"]
+    if e["kind"] == "gate-answered":
+        return gate_answered_session(pk)
     d = SCEN.get("decide", {}).get(e["kind"]) or {"stall": "resume", "land-failed": "block", "needs": "block",
                                                   "needs-judgement": "leftover"}.get(e["kind"], "none")
     if d == "none":
