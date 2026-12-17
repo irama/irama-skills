@@ -408,6 +408,13 @@ def op_decide(p, a):
         if not a.get("text"):
             raise Refused("leftover needs text")
         p["leftovers"].append({"text": a["text"], "to": to, "event": e["id"]})
+        r_ev = _run(p, e["run"]) if e.get("run") and any(x["id"] == e["run"] for x in p["runs"]) else None
+        if r_ev is not None and r_ev["status"] == "running":
+            # A run still `running` has no live attempt by the time its event is decided. A leftover
+            # alone would close the event and leave the run running with nothing to resume or block
+            # it, so the programme stalls unseen. Keep the event open: the attempt must still choose
+            # resume, block, reorder or abandon-leases, or exit and count towards the cap.
+            return p
     elif d == "reorder":
         for rid, ds in a.get("depends_on", {}).items():
             _run(p, rid)["depends_on"] = ds
@@ -816,6 +823,17 @@ def selftest():
     transact("t", "event", {"kind": "stall", "run": "b"})
     start("t", 8)
     assert refused(lambda: transact("t", "decide", {"event": 8, "decision": "launch"})), "unknown decision"
+
+    # (d1) a leftover on a run still `running` records the note but keeps the event open,
+    # so the run cannot be stranded; a terminal decision then closes it
+    fresh("strand")
+    transact("strand", "set", {"target": "a", "status": "running"})
+    transact("strand", "event", {"kind": "needs", "run": "a"})
+    start("strand", 1)
+    p = transact("strand", "decide", {"event": 1, "decision": "leftover", "text": "n", "to": "closing"})
+    assert p["events"][0]["status"] == "running" and len(p["leftovers"]) == 1, p["events"]
+    p = transact("strand", "decide", {"event": 1, "decision": "resume"})
+    assert p["events"][0]["status"] == "decided" and p["runs"][0]["status"] == "waiting"
 
     # (d2) decisions follow the event kind and run state; a landed run takes only a leftover
     fresh("land1")

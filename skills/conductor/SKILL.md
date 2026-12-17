@@ -55,7 +55,7 @@ The loop starts this headless, with nobody to ask. If the packet's event kind is
 | `resume` | A run stopped part-way (a crash, a stall) and its run dir still holds good work. |
 | `retry-land` | The landing failed, you committed a fix on the run's integration branch inside the run's work worktree, and the gate now passes there. |
 | `block <reason>` | The run cannot go on without a person. State the reason a reader with no context can act on. |
-| `leftover <text> --to <run-id or closing>` | A finding is real work for a later run, or a line for the closing brief. Do this alongside the main decision when a run is `landed`. |
+| `leftover <text> --to <run-id or closing>` | A finding is real work for a later run, or a line for the closing brief. Do this alongside the main decision when a run is `landed`. On a run that is still `running`, a leftover never closes the event: record it, then choose `resume`, `block`, `reorder` or `abandon-leases`. |
 | `reorder` | The dependencies or the land order are wrong. Give the new values. |
 | `abandon-leases <run-id>` | A markdown-tracker run died holding leases. |
 
