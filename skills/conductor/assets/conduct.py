@@ -246,17 +246,20 @@ def finish(packet, root):
         posted = posted if isinstance(posted, list) else []
     except (OSError, ValueError):
         posted = []
+    plabel = p["label"] if len(p["label"]) <= 60 else p["label"][:59] + "\u2026"  # keeps the push line inside the note cap
     for x in plan:
         if x["repo"] in posted:  # a retried close-out never posts a second bubble
             continue
         if x["ok"] and x["recommend"]:
-            argv = [tool, "--done", "--note", f"Done. Run in {x['label']}: {p['label']} landed on local {x['branch']}. "
+            argv = [tool, "--done", "--note", f"Done. Run in {x['label']}: {plabel} landed on local {x['branch']}. "
                     f"Pushing applies {len(x['migrations'])} migration file(s) first.", "--copy", "/push"]
         elif x["ok"]:  # a gate tie: not recommended, so the bubble carries no command to paste
-            argv = [tool, "--done", "--note", f"Done. Run in {x['label']}: {p['label']} landed on local {x['branch']}. "
+            argv = [tool, "--done", "--note", f"Done. Run in {x['label']}: {plabel} landed on local {x['branch']}. "
                     f"/push held back: the gate passed at a tie for {', '.join(x['tie'])}. Re-run the gate first."]
         else:
             argv = [tool, "--done", "--note", f"Done. No /push for {x['label']}: {x['why'] or 'nothing landed'}."]
+        if len(argv[3]) > 200:  # xagent-ask refuses a note over 200 chars (exit 64); a long programme label did it
+            argv[3] = argv[3][:199] + "\u2026"
         rc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True).returncode
         if rc != 0:
             print(f"bubble for {x['name']} failed (exit {rc}); decide nothing, retry", file=sys.stderr)
