@@ -93,6 +93,16 @@ def deny_list(kind):
                   "git worktree prune", "git * worktree prune",
                   "git branch -d", "git branch -D", "git branch --delete")
     rules += ["Bash(node scripts/db/*)", "Bash(rtk node scripts/db/*)"]
+    # A deploy script or CLI ships to production without a git push (for example
+    # scripts/move/deploy.sh). Any command that names such a script by a path is refused, so `cat`
+    # or `git add` of it by path is too: the Read and Edit tools still work on it, and `git add -A`
+    # stages it. A bare file name with no folder (a commit message, `shellcheck deploy.sh`) passes.
+    rules += [f"Bash({pre}{p})" for pre in ("", "rtk ") for p in (
+        "*/*deploy*.sh*", "*/*release*.sh*", "*remote-deploy*",
+        "bash *deploy*.sh*", "sh *deploy*.sh*", "zsh *deploy*.sh*", "source *deploy*", ". *deploy*",
+        "bash *release*.sh*",
+        "*npm run deploy*", "*pnpm run deploy*", "*pnpm deploy*", "*yarn deploy*",
+        "*wrangler * deploy*", "*wrangler deploy*", "*vercel --prod*", "*vercel deploy*")]
     rules += [f"Skill({s})" for s in ("push", "flush", "ship", "prune")]
     if kind != "landing":
         rules.append("Skill(merge)")
@@ -422,6 +432,25 @@ def guard_env(env, bin_dir, hooks_dir, kind, default_branch, remote_names=()):
     return env
 
 
+def guard_settings(env):
+    """The guard's variables as a --settings env block. Claude Code applies the user's settings
+    env to every tool call, so a user GIT_CONFIG_COUNT there would cut the guard's config entries
+    (core.hooksPath among them) off the end. A --settings block wins over the user's settings.
+    The block sits on the argv, which every local user can read, so it carries only the keys
+    guard_env writes and the config entries it counts, and refuses one that looks like a secret."""
+    n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    names = ["GIT_CONFIG_COUNT", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
+             "GIT_TERMINAL_PROMPT", "PATH", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"]
+    names += [f"GIT_CONFIG_{x}_{i}" for i in range(n) for x in ("KEY", "VALUE")]
+    names += [k for k in env if k.startswith("CONDUCTOR_") and k != "CONDUCTOR_REAL_SSH"]
+    keep = {k: env[k] for k in names if k in env}
+    for i in range(n):
+        key = keep.get(f"GIT_CONFIG_KEY_{i}", "").lower()
+        if any(w in key for w in ("extraheader", "token", "password", "secret", "auth")):
+            raise P.Refused(f"git config entry {key!r} looks like a credential; it would show on the argv")
+    return json.dumps({"env": keep})
+
+
 # ---------- the session's PATH, cwd, prompt and command line ----------
 
 def session_path(path):
@@ -504,7 +533,7 @@ def default_prompt(a):
     raise P.Refused(f"a {a['kind']} attempt needs --prompt-file")
 
 
-def session_argv(a, pid, claude, session_id):
+def session_argv(a, pid, claude, session_id, env=None):
     if a["kind"] == "command":
         if not a.get("argv"):
             raise P.Refused("a command attempt needs its argv after --")
@@ -513,6 +542,8 @@ def session_argv(a, pid, claude, session_id):
             "--output-format", "json", "--permission-mode", "auto", "--permission-prompts", "none"]
     if a["kind"] == "landing":
         argv += ["--append-system-prompt", landing_rules(pid, a["id"])]
+    if env is not None:
+        argv += ["--settings", guard_settings(env)]
     argv += ["--allowedTools", *allow_list()]  # deliver, never ask: the wrapper posts a link and nothing else
     return argv + ["--disallowedTools", *deny_list(a["kind"])]  # last: the flag takes every word after it
 
@@ -529,6 +560,34 @@ def session_env(a, pid, root, pdir, sup_start, cwd):
         env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = str(int(a["cap_s"] * 1000))
     b, h = build_guard(pdir / "attempts" / f"{a['id']}.guard", a["kind"], a["default_branch"])
     return guard_env(env, b, h, a["kind"], a["default_branch"], remotes(cwd))
+
+
+def headless(repo, prompt_file, log, branch=None, claude="claude"):
+    """Start one ad hoc headless session (claude -p) that cannot ship: the same deny list, allow
+    list and git guard as a conductor run attempt, with no programme behind it. The session's git
+    refuses every push and every move of the default branch, whatever the command looks like."""
+    repo, log = os.path.abspath(repo), os.path.abspath(log)
+    prompt = Path(prompt_file).read_text()  # read before chdir: a relative path stays valid
+    if not prompt.strip():
+        raise P.Refused(f"empty prompt in {prompt_file}")
+    branch = branch or default_branch(repo)
+    if not branch:
+        raise P.Refused(f"no origin/HEAD in {repo}: pass --default-branch so the guard keys on it")
+    import tempfile
+    guard_dir = Path(tempfile.mkdtemp(prefix="headless-guard-"))
+    b, h = build_guard(guard_dir, "run", branch)
+    env = {k: v for k, v in os.environ.items() if k != "ALLOW_FOREIGN_BRANCH_COMMIT"}
+    env["PATH"] = session_path(env.get("PATH", ""))
+    env.setdefault("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0")  # background subagents outlive the turn
+    env = guard_env(env, b, h, "run", branch, remotes(repo))
+    argv = [claude, "-p", prompt, "--permission-mode", "auto", "--permission-prompts", "none",
+            "--settings", guard_settings(env),
+            "--allowedTools", *allow_list(), "--disallowedTools", *deny_list("run")]
+    try:
+        with open(log, "a") as out:
+            return subprocess.run(argv, cwd=repo, env=env, stdout=out, stderr=out).returncode
+    finally:
+        shutil.rmtree(guard_dir, ignore_errors=True)
 
 
 # ---------- worktree locks (spike C9: `git worktree remove` has no hook) ----------
@@ -666,7 +725,7 @@ def supervise(pid, aid, root=None):
         cwd = session_cwd(a)
         env = session_env(a, pid, root, pdir, my_start, cwd)
         claude = os.environ.get("CONDUCTOR_CLAUDE_BIN") or shutil.which("claude", path=env["PATH"]) or "claude"
-        argv = session_argv(a, pid, claude, session_id)
+        argv = session_argv(a, pid, claude, session_id, env)
     except (P.Refused, OSError, ValueError) as e:
         print(f"attempt.py: refused: {e}", file=sys.stderr)
         finish(None, f"refused: {e}")
@@ -900,6 +959,8 @@ def main(argv):
     s = sub.add_parser("review"); s.add_argument("id"); s.add_argument("attempt")
     s.add_argument("--reviewer", required=True); s.add_argument("--verdict", required=True)
     s = sub.add_parser("deny"); s.add_argument("kind", choices=MODEL_KINDS)
+    s = sub.add_parser("headless"); s.add_argument("repo"); s.add_argument("prompt_file")
+    s.add_argument("log"); s.add_argument("--default-branch")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_usage()
@@ -920,6 +981,8 @@ def main(argv):
             print(f"recorded review on {a.attempt}")
         elif a.cmd == "deny":
             print("\n".join(deny_list(a.kind)))
+        elif a.cmd == "headless":
+            return headless(a.repo, a.prompt_file, a.log, a.default_branch)
     except P.Refused as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1

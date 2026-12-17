@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Start one headless Claude Code session (claude -p) that cannot ship.
+#
+#   headless-claude <repo-dir> <prompt-file> <log-file> [--default-branch <name>]
+#
+# A thread that hands work to a background session (a resumed /driver run, a batch of
+# research runs) starts it through this script, never a bare `claude -p`. The session
+# runs under the same limits as a conductor run attempt:
+#   - a git guard (shim, hooks, push sink, ssh and credential reset) that refuses every
+#     push and every move of the default branch, however the command is spelt;
+#   - the run deny list: no deploy script or CLI, no migration, no /merge, /push, /flush,
+#     /ship or /prune, and no Agent X ask.
+# A headless ask comes back answered with nobody there, so a session that may ask can
+# approve its own merge and deploy. A line in the prompt does not stop that; these do.
+# The owner ships the result from a thread with a person in it.
+set -euo pipefail
+
+if [ $# -lt 3 ]; then
+  echo "usage: headless-claude <repo-dir> <prompt-file> <log-file> [--default-branch <name>]" >&2
+  exit 64
+fi
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+attempt="$here/../skills/conductor/assets/attempt.py"
+[ -f "$attempt" ] || { echo "headless-claude: conductor guard not found at $attempt" >&2; exit 69; }
+
+exec python3 "$attempt" headless "$@"
