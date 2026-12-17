@@ -601,7 +601,9 @@ For each ticket whose blockers are all `merged` (never `in-progress`):
    A tree that differs from a passed one only in inert paths (root `*.md`, `docs/**/*.md`) skips
    the suite, and `land` journals the skip as a `gate-skip` phase. Elsewhere, pass the repo's
    typecheck, lint and tests (plus e2e only if the diff touches UI); `land` runs any such gate
-   under `heavy-job run --`.
+   under `heavy-job run --`. A Python repo with `scripts/test.sh` runs its tests through that
+   script (`bash scripts/test.sh <paths> -q`), never a bare `python3 -m pytest`: the first
+   `python3` on PATH can be a Homebrew build with no pytest.
 
    **Scope the slow suite to the ticket's diff.** A repo's slow suite (integration tests against
    a shared database, or anything else that takes tens of minutes) runs in full at landing only
