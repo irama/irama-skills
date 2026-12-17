@@ -327,10 +327,22 @@ class DenyList(Base):
             for rule in self.PUSH8 + ["Skill(push)", "Skill(flush)", "Skill(ship)", "Skill(prune)",
                                       "Bash(psql)", "Bash(vercel *)", "Bash(gh pr merge *)"]:
                 self.assertIn(rule, deny, (kind, rule))
+            for deploy in ("bash scripts/move/deploy.sh ec2337a8", "scripts/move/deploy.sh main",
+                           "/abs/repo/scripts/move/deploy.sh main", "cd /x && bash scripts/move/deploy.sh main",
+                           "source scripts/move/deploy.sh", "env FOO=1 bash scripts/move/deploy.sh",
+                           "ssh host bash app/scripts/move/remote-deploy.sh", "scripts/release.sh",
+                           "pnpm run deploy:home", "npx wrangler pages deploy dist", "npx vercel --prod"):
+                self.assertTrue(self.denied(deny, deploy), (kind, deploy))
+            for work in ("shellcheck deploy.sh", "git commit -m 'fix deploy.sh exit code'", "git add -A"):
+                self.assertFalse(self.denied(deny, work), (kind, work))
             self.assertEqual("Skill(merge)" in deny, kind != "landing", kind)
             self.assertEqual("Bash(*driver_state.py land *)" in deny, kind in ("exception", "close-out"))
             self.assertEqual("Bash(*xagent-ask*)" in deny, kind != "close-out")
             self.assertEqual(argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")], A.allow_list())
+            settings = json.loads(argv[argv.index("--settings") + 1])["env"]  # wins over a user GIT_CONFIG_COUNT
+            n = int(settings["GIT_CONFIG_COUNT"])
+            self.assertIn("core.hooksPath", [settings.get(f"GIT_CONFIG_KEY_{i}") for i in range(n)], kind)
+            self.assertNotIn("HOME", settings)  # only the guard's own keys reach the argv
             if kind != "close-out":  # deliver, never ask: the wrapper passes every deny rule, an ask does not
                 self.assertFalse(self.denied(deny, f"python3 {Path(A.__file__).parent}/deliver-link /tmp/h.md --note done"), kind)
                 self.assertTrue(self.denied(A.allow_list(), f"{Path(A.__file__).parent}/deliver-link /tmp/h.md --note done"), kind)
