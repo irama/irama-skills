@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (loop.py `unique_files`), 02 (the run id shape rule).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## What to do
 

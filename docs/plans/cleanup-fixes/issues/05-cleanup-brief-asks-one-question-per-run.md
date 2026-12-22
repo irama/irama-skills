@@ -6,7 +6,7 @@
 
 **Blocked by:** 02 (run matching and `run_id_of`).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## What to do
 
@@ -39,3 +39,9 @@
 - [ ] The first sentence of the rendered brief states the call and its price; the reader does not have to compute the trade from numbers in different sections.
 - [ ] Every Recommended option survives the document's own disclosures; a gate passed at a tie is reported as a tie and is not recommended.
 - [ ] Gate (the programme's land gate, run from the repo root): `bash scripts/test.sh skills/conductor/assets -q && for f in skills/cleanup/test_*.py skills/jobs/assets/test_sweep_done.py; do python3 "$f" >/dev/null || { echo "FAIL $f"; exit 1; }; done` passes. The cleanup and jobs tests are plain self-check scripts (run one as `python3 skills/cleanup/test_discover.py`); pytest cannot collect `skills/cleanup` because those scripts call `sys.exit` on import. New cleanup tests follow the same script style.
+
+## Closing notes
+
+- Question count for the 22 December 2026 discovery, measured by a script against the saved `discover.json` (not committed): **10 questions** with facts-only defaults (1 Finished question, 4 push, 4 thread worktrees, 1 run). 116 Abandoned worktrees became 46 rows: 20 run rows covering 90 worktrees, 19 of them in the Finished question.
+- Replaying that morning's own per-worktree answers (written in the old Park-default style) gives 22 questions, because those answers override the new defaults on the 26 non-run rows whose keys still match. Run rows have no saved answers.
+- Review fix: the build added a Delete default for a never-moved `job/*` worktree. Spec section 5 lists "idempotent job" only as a case where Delete is offered, and its Default line names runs only, so the rule was reverted. Those rows keep the Park default, which raises the question count above the 10 measured here.

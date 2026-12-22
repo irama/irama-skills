@@ -52,17 +52,31 @@ with tempfile.TemporaryDirectory() as t:
     g(repo, "config", "status.showUntrackedFiles", "no")
     wt[9] = os.path.join(t, "elsewhere-9")
     g(repo, "worktree", "add", "-q", "-b", "job/9-x", wt[9], "main")
+    wt[10] = os.path.join(t, "r-wt/job-10-x")  # only the xcoach plugin's rule file: rebuilds, goes
+    g(repo, "worktree", "add", "-q", "-b", "job/10-x", wt[10], "main")
+    os.makedirs(os.path.join(wt[10], ".claude/rules"))
+    open(os.path.join(wt[10], ".claude/rules/xcoach-front-desk.md"), "w").write("r")
+    open(os.path.join(repo, ".git/info/exclude"), "a").write(".claude/\n")
     runs = os.path.join(t, "runs")
     os.makedirs(runs)
     open(os.path.join(runs, "5.json"), "w").write("{}")  # live run on job 5
     col = lambda i, c, **k: dict(id=i, column=c, **k)  # noqa: E731
     done = {"jobs": [col(1, "done"), col(2, "done"), col(3, "done"), col(4, "done", awaiting=True), col(5, "done"),
-                     col(6, "done"), col(7, "done"), col(8, "done"), col(9, "done")]}
+                     col(6, "done"), col(7, "done"), col(8, "done"), col(9, "done"), col(10, "done")]}
     awaiting = {"jobs": [col(4, "done", awaiting=True)]}
     S.is_live = lambda p: False  # no real sessions in a synthetic repo
-    S.sweep(done, awaiting, {"repos": [{"path": repo}, {"path": repo}]}, runs)
-    gone = {1, 6, 8}
-    for i in range(1, 10):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        S.sweep(done, awaiting, {"repos": [{"path": repo}, {"path": repo}]}, runs)
+    out = buf.getvalue()
+    assert "JOB-7 kept " in out and "job-7-x: unique ignored files (.env)" in out, out
+    assert "job-2-x: dirty" in out, out
+    assert "JOB-5 kept" in out and "run record present" in out, out
+    assert "JOB-10 kept" not in out, out
+    gone = {1, 6, 8, 10}
+    for i in range(1, 11):
         exists = os.path.isdir(wt[i])
         has_branch = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", f"refs/heads/job/{i}-x"],
                                     capture_output=True).returncode == 0

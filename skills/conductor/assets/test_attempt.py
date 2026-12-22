@@ -19,6 +19,7 @@ ME = str(HERE / "attempt.py")
 sys.path.insert(0, str(HERE))
 import attempt as A  # noqa: E402
 import programme as P  # noqa: E402
+import loop  # noqa: E402,F401  (registers the loop-* operations)
 
 STUB = """#!/bin/sh
 printf '%s\\0' "$@" > "$STUB_DIR/argv"
@@ -275,6 +276,23 @@ class Supervisor(Base):
         aid = self.new()
         self.supervise(aid, "push")
         self.assertEqual((self.stub / "push-rc").read_text().strip(), "77")
+
+    def test_resume_after_api_error(self):
+        P.transact("prog", "loop-start-run", {"run": "a", "run_dir": str(self.run_dir), "attempt": {
+            "id": "run-0", "kind": "run", "run": "a", "run_dir": str(self.run_dir), "default_branch": "main"}})
+        P.transact("prog", "attempt-start", {"id": "run-0", "supervisor": {"pid": 1, "pid_start": "x"},
+                                             "session_id": "dead", "ts": 1})
+        P.transact("prog", "attempt-exit", {"id": "run-0", "exit_code": 1, "reason": "exit", "ts": 2})
+        P.transact("prog", "loop-settle", {"id": "run-0", "run": "a", "run_status": "waiting", "run_fields": {
+            "api_retries": 1, "resume_session_id": "dead"}})
+        P.transact("prog", "loop-start-run", {"run": "a", "run_dir": str(self.run_dir), "attempt": {
+            "id": "run-1", "kind": "run", "run": "a", "run_dir": str(self.run_dir), "default_branch": "main"}})
+        self.assertNotIn("resume_session_id", P.open_programme("prog")["runs"][0])
+        self.assertEqual(self.supervise("run-1").returncode, 0)
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("--resume") + 1], "dead")
+        self.assertNotIn("--session-id", argv)
+        self.assertEqual(self.rec("run-1")["session_id"], "dead")
 
 
 class DenyList(Base):

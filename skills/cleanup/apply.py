@@ -10,6 +10,7 @@ Push and merge rows go to ship.py (range checks, one push per repo, prune after 
 Every outside effect is injected (ctx_fn, orca_fn, claims_fn, tools, ask_fn, home), so tests use synthetic repos.
 """
 import argparse
+import collections
 import datetime
 import fnmatch
 import hashlib
@@ -33,9 +34,9 @@ import ship as SH  # noqa: E402
 SECRETS = (".env*", "*.pem", "*.key", "credentials*", ".npmrc")
 PARK_DAYS = 30
 LEAVE, AGAIN = "Leave it for next cleanup", "Re-check and apply now"
-UNSUPPORTED = set()
+UNSUPPORTED = set()  # every road the brief offers now runs
 # parks, deletes, merges, resumes, pushes now, deferred pushes
-ORDER = {MB.PARK: 0, MB.DELETE: 1, MB.MERGE: 2, MB.RESUME: 3, MB.PUSH_NOW: 4, MB.PUSH_LATER: 5}
+ORDER = {MB.PARK: 0, MB.DELETE: 1, MB.RUN_DELETE: 1, MB.MERGE: 2, MB.RESUME: 3, MB.RUN_RESUME: 3, MB.PUSH_NOW: 4, MB.PUSH_LATER: 5}
 
 
 # ── reading the responses ────────────────────────────────────────────────────
@@ -234,6 +235,21 @@ def prune_ready(repo, ctx_fn, orca_fn, claims_fn, tools):
 
 # ── the run ──────────────────────────────────────────────────────────────────
 
+def run_outcome(outs):
+    """One result for a run row from its members' results: one status when they agree, else `partly done`.
+    `counts` holds each member status, so the round-two call counts worktrees, not the run row."""
+    sts = {o["status"] for _, o in outs}
+    res = {"status": sts.pop() if len(sts) == 1 else "partly done",
+           "counts": dict(collections.Counter(o["status"] for _, o in outs)),
+           "text": " ".join(f"{m['name']}: {o['text']}" for m, o in outs),
+           "kept": [k for _, o in outs for k in o.get("kept") or []],
+           "members": {m["key"]: o for m, o in outs}}
+    undo = "; ".join(o["undo"] for _, o in outs if o.get("undo"))
+    if undo:
+        res["undo"] = undo
+    return res
+
+
 def find(d, path):
     rp = os.path.realpath(path)
     for r in d["repos"]:
@@ -294,6 +310,60 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
     for row, res in todo:  # only Push now approves the shown range for an immediate push; Push when the running work lands always waits for its watcher
         if row["key"].startswith("push-"):
             pushes.setdefault(row["path"], {"merged": []}).update(shown=res["opt"] == MB.PUSH_NOW, row=row)
+
+    def recheck(row):
+        """(repo, w, fresh, why): the worktree's facts now, and why it may not be acted on (None when it may)."""
+        repo, w = find(d, row["path"])
+        if repo is None:
+            return None, None, None, "it was not found in this run's discovery"
+        fresh = PA.fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn)
+        if reapply and fresh:
+            row.update(tip=fresh["tip"], dirty_count=fresh.get("dirty_count"), untracked_count=fresh.get("untracked_count"))
+        return repo, w, fresh, problem_with(row, fresh, ctx_fn(orca_ok))
+
+    def run_orca(row):
+        """The Orca row to launch a run thread in: the run's work worktree, or the repo's main checkout when that is gone."""
+        orca, _ = orca_fn()
+        for p in row.get("work") or []:
+            repo, w = find(d, p)
+            if w and os.path.isdir(w["path"]):
+                return orca.get(os.path.realpath(w["path"])) or w.get("orca")
+        repo, _ = find(d, row["path"])
+        main = next((x for x in (repo or {}).get("worktrees", []) if x.get("is_main")), None)
+        return main and (orca.get(os.path.realpath(main["path"])) or main.get("orca"))
+
+    def act(row, opt, res, key):
+        """One worktree: re-check it, then run `opt`. Resume and Merge record into `res`, the result kept under `key`."""
+        nonlocal launched
+        repo, w, fresh, why = recheck(row)
+        if repo is None:
+            return {"status": "failed", "text": "Not found in this run's discovery, so nothing ran."}
+        if why:
+            ask_fn(**make_ask(f"{row['repo']}/{row['name']}: {why}, so cleanup did not run '{opt}'. What now?", [LEAVE, AGAIN]))
+            return {"status": "asked", "text": f"Nothing ran: {why}. An Agent X ask went out."}
+        fresh["orca"] = fresh.get("orca") or w.get("orca")
+        try:
+            if opt == MB.RESUME:
+                out = RS.resume(row, fresh, tools, now, launched)
+                launched += out["status"] in COUNTED
+                if out.get("ask"):
+                    ask_fn(**make_ask(**out.pop("ask")))
+                res.update(out)
+                write_result(run_dir, key, res)  # at once, so an interrupted apply never re-launches this row
+                if out.get("bubble"):
+                    done_fn(**out["bubble"])
+            elif opt == MB.MERGE:
+                out = SH.merge_branch(repo, fresh, tools)
+                if out["status"] == "merged":
+                    pushes.setdefault(repo["path"], {"merged": [], "shown": False})["merged"].append((row, res, out["landed"]))
+            else:
+                out = park(row, home, now) if opt == MB.PARK else delete(row, repo, fresh, run_dir, home, tools, datetime.date.fromtimestamp(now))
+        except OSError as e:
+            out = {"status": "failed", "text": f"Failed: {e}"}
+        if opt == MB.PARK and out.get("status") == "parked":
+            MB.set_orca_status(fresh, MB.PARKED_STATUS)
+        return out
+
     for row, res in sorted(todo, key=lambda t: ORDER.get(t[1]["opt"], 9)):
         if row["key"].startswith("vol-"):
             res.update(remove_volume(row, tools))
@@ -305,41 +375,41 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
             else:
                 pushes[row["path"]]["now" if res["opt"] == MB.PUSH_NOW else "later"] = (row, res)
             continue
-        repo, w = find(d, row["path"])
-        if repo is None:
-            res.update(status="failed", text="Not found in this run's discovery, so nothing ran.")
-            continue
-        fresh = PA.fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn)
-        if reapply and fresh:
-            row.update(tip=fresh["tip"], dirty_count=fresh.get("dirty_count"), untracked_count=fresh.get("untracked_count"))
-        why = problem_with(row, fresh, ctx_fn(orca_ok))
-        if why:
-            ask = make_ask(f"{row['repo']}/{row['name']}: {why}, so cleanup did not run '{res['opt']}'. What now?", [LEAVE, AGAIN])
-            ask_fn(**ask)
-            res.update(status="asked", text=f"Nothing ran: {why}. An Agent X ask went out.")
-            continue
-        fresh["orca"] = fresh.get("orca") or w.get("orca")
-        try:
-            if res["opt"] == MB.RESUME:
-                out = RS.resume(row, fresh, tools, now, launched)
+        if row.get("members"):  # a run row: Delete and Park fan out per member, Resume, Merge and Investigate run once for the run
+            conductor_resume = res["opt"] == MB.RUN_RESUME and MB.conductor_open(row)
+            if res["opt"] in (MB.RUN_DELETE, MB.PARK):
+                one = MB.DELETE if res["opt"] == MB.RUN_DELETE else MB.PARK
+                res.update(run_outcome([(m, act(dict(m), one, {}, m["key"])) for m in row["members"]]))
+            elif res["opt"] == MB.INVESTIGATE or conductor_resume:  # read-only investigation, or /conductor then /flush: one thread for the run
+                # one approval covers the whole run, so every member must still pass its re-check
+                bad = [(m, recheck(dict(m))[3]) for m in row["members"]]
+                bad = [(m, why) for m, why in bad if why]
+                if bad:
+                    why = "; ".join(f"{m['name']}: {why}" for m, why in bad)
+                    ask_fn(**make_ask(f"{row['repo']}/{row['name']}: {why}, so cleanup did not run '{res['opt']}'. What now?", [LEAVE, AGAIN]))
+                    res.update(status="asked", text=f"Nothing ran: {why}. An Agent X ask went out.")
+                    continue
+                out = RS.run_launch(row, "resume" if conductor_resume else "investigate", run_orca(row), tools, now, launched)
                 launched += out["status"] in COUNTED
-                if out.get("ask"):
-                    ask_fn(**make_ask(**out.pop("ask")))
                 res.update(out)
                 write_result(run_dir, row["key"], res)  # at once, so an interrupted apply never re-launches this row
                 if out.get("bubble"):
                     done_fn(**out["bubble"])
-            elif res["opt"] == MB.MERGE:
-                out = SH.merge_branch(repo, fresh, tools)
-                if out["status"] == "merged":
-                    pushes.setdefault(repo["path"], {"merged": [], "shown": False})["merged"].append((row, res, out["landed"]))
-            else:
-                out = park(row, home, now) if res["opt"] == MB.PARK else delete(row, repo, fresh, run_dir, home, tools, datetime.date.fromtimestamp(now))
-        except OSError as e:
-            out = {"status": "failed", "text": f"Failed: {e}"}
-        if res["opt"] == MB.PARK and out.get("status") == "parked":
-            MB.set_orca_status(fresh, MB.PARKED_STATUS)
-        res.update(out)
+            elif res["opt"] == MB.RUN_RESUME and not row["handoffs"]:
+                res.update(status="unsupported", text="Not yet supported: a run with no handoff cannot be resumed in this build, so nothing was done. The run comes back at the next cleanup.")
+            else:  # one approval covers the whole run, so every member must still pass its re-check before the lead acts
+                bad = [(m, recheck(dict(m))[3]) for m in row["members"] if m["path"] != row["path"]]
+                bad = [(m, why) for m, why in bad if why]
+                if bad:
+                    why = "; ".join(f"{m['name']}: {why}" for m, why in bad)
+                    ask_fn(**make_ask(f"{row['repo']}/{row['name']}: {why}, so cleanup did not run '{res['opt']}'. What now?", [LEAVE, AGAIN]))
+                    res.update(status="asked", text=f"Nothing ran: {why}. An Agent X ask went out.")
+                    continue
+                lead = next(m for m in row["members"] if m["path"] == row["path"])
+                res.update(act(dict(lead, key=row["key"], handoffs=row["handoffs"]),
+                               MB.RESUME if res["opt"] == MB.RUN_RESUME else res["opt"], res, row["key"]))
+            continue
+        res.update(act(row, res["opt"], res, row["key"]))
     ship_pushes(pushes, d, run_dir, ctx_fn, orca_ok, orca_fn, claims_fn, tools, ask_fn, now)
     return results
 

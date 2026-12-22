@@ -6,7 +6,7 @@
 
 **Blocked by:** 03 (same file, loop.py).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## What to do
 

@@ -42,6 +42,178 @@ def commit(repo, name):
     git(repo, "commit", "-qm", name)
 
 
+RID = "20261218T023817-search-build-6b40"
+
+
+def test_run_rows(tmp):
+    """A run row acts once: Resume calls the launcher once, Delete all runs the per-worktree delete per member, none touches nothing."""
+    home = Path(tmp, "runhome")
+    (home / ".claude" / "cleanup").mkdir(parents=True)
+    a = os.path.join(tmp, "runrepo")
+    os.makedirs(a)
+    git(a, "init", "-q", "-b", "main")
+    commit(a, "base")
+    P = lambda i: os.path.join(tmp, "runrepo-wt", f"t{i}")
+    for i in (1, 2, 3):
+        git(a, "worktree", "add", "-q", "-b", f"ticket/t{i}-{RID}", P(i), "main")
+        commit(P(i), f"t{i}")
+    open(os.path.join(a, "HANDOFF-run.md"), "w").write(f"Resume the run on ticket/t1-{RID}.\n")
+    ctx_fn = lambda ok: {"now": time.time(), "sessions": [], "proc_cwds": [], "parked": D.load_parked(home),
+                         "self_cwd": "/nonexistent", "orca_ok": ok, "tmp": tmp}
+
+    def discover():
+        r = D.process_repo(Path(a), {}, False, lambda r_, rows: [])
+        D.mark_nesting([r])
+        D.classify_all([r], ctx_fn(True))
+        for w in r["worktrees"]:
+            w["orca"] = {"id": "repo1::" + w["path"]}
+        return {"repos": [r], "groups": {}, "counts": {"repos": 1, "worktrees": len(r["worktrees"]), "fetch_failures": 0}}
+
+    d = discover()
+    rows = MB.build_rows(d, Path(tmp, "runrows"), "r", "/nonexistent", home=home)
+    MB.render(rows)
+    rr = next((r for r in rows["abandoned"] if r.get("members")), None)
+    check("setup: one run row with 3 members and Resume offered", rr is not None and len(rr["members"]) == 3
+          and MB.RUN_RESUME in rr["options"], rows["abandoned"])
+    launches = []
+    receipt = json.dumps({"ok": True, "result": {"launch": {"prompt": {"outcome": "journaled"}, "outcome": {"kind": "t", "handle": "h"}}}})
+    tools = {"orca_rm": lambda p: (1, "no"), "kill_repo": lambda p: (0, ""),
+             "orca_launch": lambda sel, prompt: (launches.append((sel, prompt)), (0, receipt))[1]}
+    go = lambda note, name: A.apply_all(rows, d, {"notes": {rr["key"]: note}}, Path(tmp, name), home, ctx_fn, lambda: ({}, True),
+                                        lambda r_, rw: [], tools, lambda **x: None)
+    for n in ("run-none", "run-resume", "run-delete"):
+        Path(tmp, n).mkdir()
+    res = go("none", "run-none")
+    check("none: nothing touched", res[rr["key"]]["status"] == "none" and not launches and all(os.path.isdir(P(i)) for i in (1, 2, 3)))
+    import copy
+    stale = copy.deepcopy(rows)  # a non-lead member's tip moved after the brief: the run must not act from the lead
+    sr = next(r for r in stale["abandoned"] if r.get("members"))
+    sr["members"][1]["tip"] = "0" * 40
+    sr["options"][2:2] = [MB.RUN_DELETE, MB.MERGE]
+    for opt, n in ((MB.RUN_RESUME, "stale-resume"), (MB.MERGE, "stale-merge")):
+        Path(tmp, n).mkdir()
+        asks = []
+        sres = A.apply_all(stale, d, {"notes": {sr["key"]: opt}}, Path(tmp, n), home, ctx_fn, lambda: ({}, True),
+                           lambda r_, rw: [], tools, lambda **x: asks.append(x))
+        check(f"stale member: {opt} asks and does not act", sres[sr["key"]]["status"] == "asked" and len(asks) == 1
+              and not launches and len(git(a, "log", "--oneline", "main").splitlines()) == 1, (sres, asks, launches))
+        launches.clear()
+    for m in sr["members"]:
+        m["tip"] = "0" * 40
+    Path(tmp, "stale-delete").mkdir()
+    sres = A.apply_all(stale, d, {"notes": {sr["key"]: MB.RUN_DELETE}}, Path(tmp, "stale-delete"), home, ctx_fn, lambda: ({}, True),
+                       lambda r_, rw: [], tools, lambda **x: None)
+    check("stale members: Delete all keeps every member that fails its re-check", sres[sr["key"]]["status"] == "asked"
+          and all(os.path.isdir(P(i)) for i in (1, 2, 3)), sres)
+    launches.clear()
+    Path(tmp, "stale-inv").mkdir()
+    sres = A.apply_all(stale, d, {"notes": {sr["key"]: MB.INVESTIGATE}}, Path(tmp, "stale-inv"), home, ctx_fn, lambda: ({}, True),
+                       lambda r_, rw: [], tools, lambda **x: None)
+    check("stale members: Investigate re-checks them too, asks, launches nothing", sres[sr["key"]]["status"] == "asked" and not launches, (sres, launches))
+    res = go(MB.RUN_RESUME, "run-resume")
+    check("Resume: the launcher is called once for the whole run", len(launches) == 1 and res[rr["key"]]["status"] == "launched", (launches, res))
+    check("Resume: launched in the run's lead worktree", launches and launches[0][0] == "id:repo1::" + P(1), launches)
+    launches.clear()
+    inv = A.apply_all(rows, d, {"notes": {rr["key"]: MB.INVESTIGATE}}, Path(tmp, "run-none"), home, ctx_fn, lambda: ({}, True),
+                      lambda r_, rw: [], tools, lambda **x: None, only=rr["key"])
+    check("Investigate: one read-only launch in the main checkout (no work worktree recorded)", inv[rr["key"]]["status"] == "launched"
+          and len(launches) == 1 and launches[0][0] == "id:repo1::" + os.path.realpath(a) and "read-only" in launches[0][1]
+          and RID in launches[0][1] and "/flush" not in launches[0][1], (inv, launches))
+
+    rr["options"].insert(2, MB.RUN_DELETE)  # Delete all needs a landed run; the fan-out is what this checks
+    res = go(MB.RUN_DELETE, "run-delete")
+    r = res[rr["key"]]
+    check("Delete all: each member went through the per-worktree delete", r["status"] == "deleted"
+          and not any(os.path.exists(P(i)) for i in (1, 2, 3)) and len(r["members"]) == 3, r)
+    check("Delete all: each member tip tagged", all(git(a, "tag", "--list", f"cleanup/deleted/ticket/t{i}-{RID}-*") for i in (1, 2, 3)),
+          git(a, "tag", "--list"))
+    check("Delete all: one undo per member", r.get("undo", "").count("worktree add") == 3, r.get("undo"))
+    check("Delete all: the round-two call counts each deleted member", "deleted 3 " in MB.results_call({rr["key"]: r}), MB.results_call({rr["key"]: r}))
+    mixed = A.run_outcome([({"key": "m1", "name": "a"}, {"status": "deleted", "text": "Deleted."}),
+                           ({"key": "m2", "name": "b"}, {"status": "deleted", "text": "Deleted."}),
+                           ({"key": "m3", "name": "c"}, {"status": "asked", "text": "Nothing ran: its tip moved."})])
+    call = MB.results_call({"run": dict(mixed, label=MB.RUN_DELETE)})
+    check("mixed Delete all: the call states both actions", "deleted 2 " in call and "asked you about 1" in call and "Left alone" not in call, call)
+
+
+def test_run_launch(tmp):
+    """A conductor run with no handoff: the untouched brief resumes it once (/conductor, then /flush) in its work worktree."""
+    home = Path(tmp, "conhome")
+    (home / ".claude" / "cleanup").mkdir(parents=True)
+    a = os.path.join(tmp, "conrepo")
+    os.makedirs(a)
+    git(a, "init", "-q", "-b", "main")
+    commit(a, "base")
+    work = os.path.join(tmp, "conrepo-wt", "work")
+    git(a, "worktree", "add", "-q", "-b", f"driver/{RID}", work, "main")
+    commit(work, "w")
+    for i in (1, 2):
+        p = os.path.join(tmp, "conrepo-wt", f"t{i}")
+        git(a, "worktree", "add", "-q", "-b", f"ticket/t{i}-{RID}", p, "main")
+        commit(p, f"t{i}")
+    run_dir_src = os.path.join(a, ".scratch", "driver-runs", RID)
+    os.makedirs(run_dir_src)
+    Path(run_dir_src, "state.json").write_text(json.dumps({"_run": {"work": work}}))
+    pd = home / ".claude" / "state" / "programmes" / "nav-two"
+    pd.mkdir(parents=True)
+    (pd / "programme.json").write_text(json.dumps({"id": "nav-two", "label": "Nav two", "status": "solo", "gates": [], "runs": [
+        {"id": "search-build", "repo": a, "status": "blocked", "run_dir": run_dir_src, "branch": None, "landed_sha": None}]}))
+    ctx_fn = lambda ok: {"now": time.time(), "sessions": [], "proc_cwds": [], "parked": {}, "self_cwd": "/nonexistent", "orca_ok": ok, "tmp": tmp}
+
+    def discover():
+        r = D.process_repo(Path(a), {}, False, lambda r_, rows: [])
+        D.mark_nesting([r])
+        D.classify_all([r], ctx_fn(True), D.load_programmes(home))
+        for w in r["worktrees"]:
+            w["orca"] = {"id": "repo1::" + w["path"]}
+        return {"repos": [r], "groups": {}, "counts": {"repos": 1, "worktrees": len(r["worktrees"]), "fetch_failures": 0}}
+
+    launches = []
+    receipt = json.dumps({"ok": True, "result": {"launch": {"prompt": {"outcome": "journaled"}, "outcome": {"kind": "t", "handle": "h"}}}})
+    tools = {"orca_rm": lambda p: (1, "no"), "kill_repo": lambda p: (0, ""),
+             "orca_launch": lambda sel, prompt: (launches.append((sel, prompt)), (0, receipt))[1]}
+
+    def go(d, rows, name, notes, prior=None):
+        rd = Path(tmp, name)
+        rd.mkdir()
+        if prior:
+            (rd / "results.json").write_text(json.dumps(prior))
+        dones = []
+        res = A.apply_all(rows, d, {"notes": notes}, rd, home, ctx_fn, lambda: ({}, True), lambda r_, rw: [], tools, lambda **x: None,
+                          done_fn=lambda **x: dones.append(x))
+        return res, dones
+
+    d = discover()
+    rows = MB.build_rows(d, Path(tmp, "conrows"), "r", "/nonexistent", home=home)
+    MB.render(rows)
+    rr = next((r for r in rows["abandoned"] if r.get("members")), None)
+    check("setup: a conductor run row with no handoff, Resume preselected", rr and rr["conductor"] and not rr["handoffs"]
+          and rr["recommendation"] == MB.RUN_RESUME and rr["work"] == [os.path.realpath(work)], rr and (rr["recommendation"], rr["work"]))
+    res, _ = go(d, rows, "con-untouched", {})  # the brief sent back untouched
+    r = res[rr["key"]]
+    check("untouched brief: Resume launches one thread", r["status"] == "launched" and len(launches) == 1, (r, launches))
+    sel, prompt = launches[0]
+    check("untouched brief (blocked run): waiting transition, then /conductor <programme>, the run id and /flush in the prompt",
+          prompt.index("set nav-two search-build waiting") < prompt.index("/conductor nav-two") and RID in prompt and "/flush" in prompt, prompt)
+    check("untouched brief: launched in the run's work worktree", sel == "id:repo1::" + os.path.realpath(work), sel)
+    launches.clear()
+    res, _ = go(d, rows, "con-inv", {rr["key"]: MB.INVESTIGATE})
+    check("Investigate: read-only, names the run, no /flush", res[rr["key"]]["status"] == "launched" and len(launches) == 1
+          and "read-only" in launches[0][1] and RID in launches[0][1] and "/flush" not in launches[0][1]
+          and not launches[0][1].startswith("/conductor"), launches)
+    launches.clear()
+    full = {f"x{i}": {"status": "launched"} for i in range(3)}
+    res, dones = go(d, rows, "con-cap", {rr["key"]: MB.INVESTIGATE}, prior=full)
+    check("cap reached: Investigate falls back to a done bubble, no launch", res[rr["key"]]["status"] == "bubble" and not launches and len(dones) == 1, (res, dones))
+    git(a, "worktree", "remove", "--force", work)  # the work worktree is gone
+    d2 = discover()
+    rows2 = MB.build_rows(d2, Path(tmp, "conrows2"), "r", "/nonexistent", home=home)
+    MB.render(rows2)
+    res, _ = go(d2, rows2, "con-gone", {})
+    check("work worktree gone: launches in the repo's main checkout", res[rr["key"]]["status"] == "launched" and len(launches) == 1
+          and launches[0][0] == "id:repo1::" + os.path.realpath(a), (res, launches))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp())
     home = Path(tmp, "home")
@@ -331,6 +503,8 @@ def main():
           o4["status"] == "deleted" and sorted(o4["kept"]) == [".env.dangling", ".env.live"]
           and all(os.path.islink(kd / n) for n in o4["kept"]) and stat.S_IMODE(os.stat(real).st_mode) == 0o644 and not os.path.exists(wt4), o4)
 
+    test_run_rows(tmp)
+    test_run_launch(tmp)
     check("the real home was never written", not any(str(Path.home() / ".claude" / "cleanup" / "kept") in c for c in calls["kill"]))
     if FAILS:
         print(f"\n{len(FAILS)} FAILED")

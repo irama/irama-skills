@@ -538,7 +538,9 @@ def session_argv(a, pid, claude, session_id, env=None):
         if not a.get("argv"):
             raise P.Refused("a command attempt needs its argv after --")
         return list(a["argv"])
-    argv = [claude, "-p", a.get("prompt") or default_prompt(a), "--session-id", session_id,
+    # a retry after an API error resumes the dead session; --session-id with --resume needs --fork-session
+    sess = ["--resume", a["resume_session_id"]] if a.get("resume_session_id") else ["--session-id", session_id]
+    argv = [claude, "-p", a.get("prompt") or default_prompt(a), *sess,
             "--output-format", "json", "--permission-mode", "auto", "--permission-prompts", "none"]
     if a["kind"] == "landing":
         argv += ["--append-system-prompt", landing_rules(pid, a["id"])]
@@ -701,7 +703,7 @@ def supervise(pid, aid, root=None):
     pdir = P._paths(root, pid)[0]
     a = _attempt(P.open_programme(pid, root), aid)
     me, my_start = os.getpid(), lstart(os.getpid())
-    session_id = str(uuid.uuid4())
+    session_id = a.get("resume_session_id") or str(uuid.uuid4())
     try:
         P.transact(pid, "attempt-start", {"id": aid, "supervisor": {"pid": me, "pid_start": my_start},
                                           "session_id": session_id, "ts": time.time()}, root)

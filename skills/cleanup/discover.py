@@ -361,6 +361,81 @@ def parked_until(v, now):
         return 0.0
 
 
+RUN_ID_RE = re.compile(r"(?<![0-9A-Za-z])(\d{8}T\d{6}-[A-Za-z0-9._-]+-[0-9a-f]{4})$")
+
+
+def run_id_of(branch):
+    """Trailing run id of a branch, only when it has the driver's generated shape
+    `<YYYYMMDD>T<HHMMSS>-<slug>-<4 hex>`; else None. Shared by the conductor and the brief."""
+    m = RUN_ID_RE.search(branch or "")
+    return m.group(1) if m else None
+
+
+def load_programmes(home):
+    """Every conductor run record, keyed by repo realpath. Read once per scan; unreadable files are skipped."""
+    idx = {}
+    for pj in sorted((home / ".claude" / "state" / "programmes").glob("*/programme.json")):
+        try:
+            prog = json.loads(pj.read_text())
+            runs = prog.get("runs") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        events = [e for e in prog.get("events") or [] if isinstance(e, dict)]
+        # solo: /conductor ran the one run in its own thread (status "solo", or a planned one-run programme with no gates)
+        solo = prog.get("status") == "solo" or (prog.get("status") == "planned" and len(runs) == 1 and not prog.get("gates"))
+        for r in runs:
+            if not isinstance(r, dict) or not isinstance(r.get("repo"), str):
+                continue
+            rd = r.get("run_dir") if isinstance(r.get("run_dir"), str) else None
+            work = []
+            if rd:
+                try:
+                    w = json.loads((Path(rd) / "state.json").read_text())["_run"].get("work")
+                    work = [os.path.realpath(x) for x in ([w] if isinstance(w, str) else w or [])]
+                except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                    pass
+            idx.setdefault(os.path.realpath(r["repo"]), []).append(
+                {"id": r.get("id"), "status": r.get("status"), "landed_sha": r.get("landed_sha"),
+                 "finished_tip": r.get("finished_tip"), "branch": r.get("branch"), "run_dir": rd,
+                 "run_id": os.path.basename(rd.rstrip("/")) if rd else None, "work": work,
+                 "programme": prog.get("id"), "pstatus": prog.get("status"), "solo": solo, "label": prog.get("label"), "blocked_reason": r.get("blocked_reason"),
+                 "last_event": next((e.get("detail") for e in reversed(events) if e.get("run") == r.get("id")), None)})
+    return idx
+
+
+def run_hits(w, records):
+    """Every run record this worktree matches: [] is no match, two or more is ambiguous."""
+    rid, rp = run_id_of(w.get("branch")), os.path.realpath(w["path"])
+    return [r for r in records
+            if (rid and r["run_id"] == rid) or (w.get("branch") and r["branch"] == w["branch"]) or rp in r["work"]]
+
+
+def run_match(w, records):
+    """The run record this worktree belongs to, landed or not, or None. Unambiguous match only (two candidates: none)."""
+    hits = run_hits(w, records)
+    return hits[0] if len(hits) == 1 else None
+
+
+def landed_match(repo, w, records):
+    """The landed run record this worktree belongs to, or None. Unambiguous match only (two candidates: none)."""
+    r = run_match(w, records)
+    if r is None:
+        return None
+    if not (r["status"] == "landed" and r["landed_sha"] and r["run_dir"] and r["finished_tip"]):
+        return None
+    ref = f"origin/{repo['default_branch']}" if repo["has_origin"] else repo["default_branch"]
+    if git(repo["path"], "merge-base", "--is-ancestor", r["landed_sha"], ref)[0] != 0:
+        return None
+    return r
+
+
+def tip_landed(repo, w, records):
+    """True when this worktree's run landed and its tip is part of the landed work (finished_tip or landed_sha)."""
+    lr = landed_match(repo, w, records) if w.get("tip") else None
+    return bool(lr) and any(git(repo["path"], "merge-base", "--is-ancestor", w["tip"], x)[0] == 0
+                            for x in (lr["finished_tip"], lr["landed_sha"]))
+
+
 def build_ctx(home, orca_ok, self_cwd, now=None):
     return {"now": now or time.time(), "sessions": load_sessions(home), "proc_cwds": load_proc_cwds(),
             "parked": load_parked(home), "self_cwd": os.path.realpath(self_cwd), "orca_ok": orca_ok,
@@ -430,7 +505,7 @@ def schedule_dir():
     return Path.home() / ".claude" / "cleanup" / "scheduled"
 
 
-def classify_one(repo, w, ctx, by_path, runs):
+def classify_one(repo, w, ctx, by_path, runs, programmes=None):
     """Return (group, reason, recommendation) by spec section 2, rules in order."""
     rp = os.path.realpath(w["path"])
     now = ctx["now"]
@@ -478,6 +553,8 @@ def classify_one(repo, w, ctx, by_path, runs):
     remote = repo["has_origin"]
     cherry_clean = w["unmerged_patches"] == 0 and w.get("range_has_merges") is False
     merged_remote = bool(remote and (w["on_remote"] or cherry_clean or w.get("content_in_default")))
+    if tip_landed(repo, w, (programmes or {}).get(os.path.realpath(repo["path"]), [])):
+        merged_remote = True  # the conductor's record says this run landed and the tip is part of it
     blockers = []
     if w["has_nested"]:
         blockers.append("holds nested worktrees")
@@ -514,13 +591,13 @@ def classify_one(repo, w, ctx, by_path, runs):
     return "Abandoned", "; ".join(blockers) + " (no Delete option)", None
 
 
-def classify_all(repos, ctx):
+def classify_all(repos, ctx, programmes=None):
     items = [(r, w) for r in repos for w in r["worktrees"]]
     items.sort(key=lambda x: len(os.path.realpath(x[1]["path"])))  # parents before nested children
     by_path = {w["path"]: w for _, w in items}
     runs = {r["path"]: load_runs(r, ctx) for r in repos}
     for r, w in items:
-        w["group"], w["reason"], w["recommendation"] = classify_one(r, w, ctx, by_path, runs[r["path"]])
+        w["group"], w["reason"], w["recommendation"] = classify_one(r, w, ctx, by_path, runs[r["path"]], programmes)
     held = {"waiting-on-user", "blocked"}
     for r in repos:
         r["push"] = None
@@ -571,7 +648,7 @@ def main(argv=None):
         results = list(ex.map(lambda r: process_repo(r, orca, not args.no_fetch, claims_fn), sorted(uniq.values())))
     # Repos reached only through another repo's worktree list are already inside that repo's rows.
     mark_nesting(results)
-    groups = classify_all(results, build_ctx(home, orca_ok, args.self_cwd))
+    groups = classify_all(results, build_ctx(home, orca_ok, args.self_cwd), load_programmes(home))
     nwt = sum(len(r["worktrees"]) for r in results)
     d = {"orca_available": orca_ok, "seconds": round(time.time() - t0, 1),
          "counts": {"repos": len(results), "worktrees": nwt,

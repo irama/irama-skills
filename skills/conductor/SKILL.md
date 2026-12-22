@@ -59,6 +59,8 @@ The loop starts this headless, with nobody to ask. If the packet's event kind is
 | `reorder` | The dependencies or the land order are wrong. Give the new values. |
 | `abandon-leases <run-id>` | A markdown-tracker run died holding leases. |
 
+A run attempt that dies on a Claude API error (timeout, overload) raises no `stall`: the loop resumes the same session up to twice per run (`api_retries`), then stalls as usual.
+
 A `gate-answered` event comes with the gate (`gate`) and the owner's answers (`answers`) in the packet. The gate's runs wait until you decide it. Read every answer first, then decide:
 
 | Decision | Choose it when |

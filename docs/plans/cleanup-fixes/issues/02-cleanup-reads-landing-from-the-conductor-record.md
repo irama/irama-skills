@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (prune_auto.py).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## What to do
 

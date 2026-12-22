@@ -7,7 +7,8 @@ Inputs are the poller's own `jobs.py list --column done` and `list --awaiting` o
 A worktree goes only when it sits at the poller's own path (REPO-wt/job-ID-slug), is not live
 (discover.live_reason; any doubt keeps it), is clean, holds no ignored file that exists nowhere else
 (prune_auto.unsafe_ignored) and its job branch has no commit outside the default branch. Then
-the branch goes too. Prints one line per removal or failure; a kept worktree prints nothing.
+the branch goes too. Prints one line per removal or failure, and `JOB-<id> kept <path>: <guard>` for each
+Done job worktree it keeps. An idle tick with no Done job branch prints nothing.
 Job worktrees are never Orca-managed, so plain `git worktree remove` is right here.
 """
 import json
@@ -94,15 +95,32 @@ def sweep(done, awaiting, repos, runs_dir):
         refs = default_refs(repo)
         for path, br in job_worktrees(repo):
             jid = br.split("/", 1)[1].split("-", 1)[0]
-            if jid not in ids or os.path.exists(os.path.join(runs_dir, jid + ".json")) or not os.path.isdir(path):
+            if jid not in ids or not os.path.isdir(path):
+                continue
+
+            def kept(why):
+                print(f"JOB-{jid} kept {path}: {why}")
+            if os.path.exists(os.path.join(runs_dir, jid + ".json")):
+                kept("run record present")
                 continue
             if os.path.realpath(path) != os.path.realpath(f"{repo}-wt/{br.replace('/', '-')}"):
+                kept("not at the poller's path")
                 continue
-            if git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")[1] or not refs:
+            if git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")[1]:
+                kept("dirty")
+                continue
+            if not refs:
+                kept("no default ref")
                 continue
             if git(repo, "rev-list", "--count", br, "--not", *refs)[1] != "0":
+                kept("commits outside default")
                 continue
-            if PA.unsafe_ignored(repo, path) or is_live(path):
+            bad = PA.unsafe_ignored(repo, path)
+            if bad:
+                kept("unique ignored files (" + ", ".join(bad[:5]) + ")")
+                continue
+            if is_live(path):
+                kept("live")
                 continue
             rc, o = git(repo, "worktree", "remove", path)
             if rc:

@@ -126,7 +126,9 @@ on `ticket/<id>-<run_id>` or `driver/<run_id>` of a live run. **Skip step 5 item
 ticket worktree and delete no branch, in any attempt. Skip step 8's teardown too, so `$WORK` (the
 run worktree) and the integration branch survive. The conductor's loop does all of this cleanup.
 After it records `landed_sha` and checks ancestry, it removes the ticket worktrees and their
-branches, `$WORK` and `driver/$RUN_ID`.
+branches, `$WORK` and `driver/$RUN_ID`. Because this skill records no ticket branch or worktree in
+`state.json`, the loop finds the ticket branches by name: every local `ticket/*-$RUN_ID`, and only when
+`$RUN_ID` has the generated shape and no other run in any programme for the repo has the same id.
 
 **Context checkpoint (step 4).** Write step 7's write-back for landed tickets only. **Keep the
 `in-progress` claim on every unresolved ticket** (pending, in progress, or blocked awaiting the
