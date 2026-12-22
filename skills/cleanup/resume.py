@@ -158,9 +158,9 @@ def run_command(row, kind):
     run = row["run_id"]
     if kind == "resume":
         pid, prun = row["programme"], row.get("prun") or run
+        if not (valid_programme_id(pid) and valid_programme_id(prun)):  # both ids land in shell and awk below
+            return f"/conductor status {pid}" if valid_programme_id(pid) else "/conductor status"
         if row.get("rstatus") == "blocked":  # `/conductor <id>` only routes: the run must leave blocked first
-            if not valid_programme_id(prun):
-                return f"/conductor status {pid}"
             head = (f"First run this with the Bash tool: python3 {PROGRAMME} set {pid} {prun} waiting\n"
                     f"Then run /conductor {pid}\nResume run {run} of this programme and finish its remaining tickets.")
         else:

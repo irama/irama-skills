@@ -250,6 +250,10 @@ def main():
     check("a running run has no transition", "programme.py set" not in R.run_command(dict(run_row, prun="search-build", rstatus="running"), "resume"))
     bad = R.run_command(dict(blk, prun="a;b"), "resume")
     check("a bad run id never reaches a command line: status only, no flush", bad == "/conductor status prog-1" and "/flush" not in bad, bad)
+    for evil in (dict(run_row, prun="x'; touch pwned; #", rstatus="running"), dict(run_row, prun="x'; touch pwned; #"),
+                 dict(run_row, programme="p'; touch pwned; #"), dict(blk, programme="p'; touch pwned; #")):
+        out = R.run_command(evil, "resume")
+        check("a shell-unsafe programme or run id never reaches any command line", "pwned" not in out and "/flush" not in out, out)
     check("fallback bubble carries /conductor status, never /flush as a command", '--copy "/conductor status prog-1"' in bc and 'carrying /flush' not in bc and '--copy "/flush' not in bc, bc)
     ropt = dict(run_row, options=["Merge and push", "Resume, complete the work, and flush all", "Investigate", "Park"])
     ip = R.run_command(ropt, "investigate")
