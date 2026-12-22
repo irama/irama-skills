@@ -4,6 +4,8 @@
 A real git repo in a temp folder for the Abandoned-row inputs; hand-built rows for the brief.
 Nothing real is read or changed (HOME points at the temp folder).
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -14,7 +16,9 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import discover as D  # noqa: E402
 import make_brief as M  # noqa: E402
+import apply as A  # noqa: E402
 
 FAILS = []
 GENV = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
@@ -353,6 +357,240 @@ def test_costs():
           sub.startswith("Sending this back untouched approves 3 decisions: push 0 repos now (0 commits to the remote)"), sub)
 
 
+RID = "20261218T023817-search-build-6b40"
+
+
+def run_fixture(tmp, n=16):
+    """A real repo with n ticket worktrees of one blocked conductor run, plus one stand-alone worktree."""
+    a = os.path.join(tmp, "navx")
+    os.makedirs(a)
+    git(a, "init", "-q", "-b", "main")
+    open(os.path.join(a, "base.txt"), "w").write("base\n")
+    git(a, "add", ".")
+    git(a, "commit", "-qm", "base")
+    open(git(a, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"), "a").write(".scratch/\n")
+    run_dir = os.path.join(a, ".scratch", "driver-runs", RID)
+    os.makedirs(run_dir)
+    paths = []
+    for i in range(1, n + 1):
+        w = os.path.join(tmp, "navx-wt", f"t{i:02d}")
+        git(a, "worktree", "add", "-q", "-b", f"ticket/t{i:02d}-{RID}", w, "main")
+        open(os.path.join(w, f"t{i}.txt"), "w").write("x\n")
+        git(w, "add", ".")
+        git(w, "commit", "-qm", f"ticket {i}")
+        paths.append(w)
+    solo = os.path.join(tmp, "navx-wt", "solo")
+    git(a, "worktree", "add", "-q", "-b", "feat/solo", solo, "main")
+    open(os.path.join(solo, "s.txt"), "w").write("s\n")
+    git(solo, "add", ".")
+    git(solo, "commit", "-qm", "solo")
+    open(os.path.join(paths[2], "scratch.txt"), "w").write("left over\n")  # one member holds an untracked file
+    home = Path(tmp) / "runhome"
+    pd = home / ".claude" / "state" / "programmes" / "nav-two"
+    pd.mkdir(parents=True)
+    (pd / "programme.json").write_text(json.dumps({
+        "id": "nav-two", "label": "Nav part two, the Search build", "status": "running",
+        "events": [{"run": "search-build", "detail": "run attempt exited with no finished.json"}],
+        "runs": [{"id": "search-build", "repo": a, "status": "blocked", "blocked_reason": "stall cap reached",
+                  "run_dir": run_dir, "branch": None, "landed_sha": None}]}))
+    (home / ".claude" / "cleanup").mkdir(parents=True)
+    ctx = {"now": __import__("time").time(), "sessions": [], "proc_cwds": [], "parked": {}, "self_cwd": "/nonexistent",
+           "orca_ok": True, "tmp": tmp}
+    r = D.process_repo(Path(a), {}, False, lambda r_, rows: [])
+    D.mark_nesting([r])
+    D.classify_all([r], ctx, D.load_programmes(home))
+    d = {"repos": [r], "groups": {}, "counts": {"repos": 1, "worktrees": len(r["worktrees"]), "fetch_failures": 0}}
+    return d, home, a
+
+
+def test_standalone_work(tmp):
+    """A stand-alone driver run keeps its work worktree from state.json, so Resume and Investigate target it."""
+    a = os.path.join(tmp, "sa")
+    sd = Path(a) / ".scratch" / "driver-runs" / "R1"
+    sd.mkdir(parents=True)
+    wk = os.path.join(tmp, "sa-work")
+    os.makedirs(wk)
+    (sd / "state.json").write_text(json.dumps({"_run": {"work": wk}}))
+    repo = {"path": a, "worktrees": [{"path": a, "is_main": True}]}
+    got = M.standalone_work(repo, "R1")
+    check("stand-alone work path read from state.json", got == [os.path.realpath(wk)], got)
+    check("no state.json: empty", M.standalone_work(repo, "nope") == [])
+    mem = {"name": "m", "path": wk, "branch": "driver/R1", "delete_safe": False, "options": [], "dirty_count": 0, "untracked_count": 0}
+    row = M.make_run_row("sa", "R1", [mem], None, False, [], got)
+    check("the run row serialises the stand-alone work worktree", row["work"] == got, row["work"])
+    rec = {"id": "b", "status": "blocked", "programme": "p", "work": ["/x"]}
+    row = M.make_run_row("sa", "R1", [mem], rec, False, [], got)
+    check("a conductor record's work wins; its run id and status ride on the row", row["work"] == ["/x"] and row["prun"] == "b" and row["rstatus"] == "blocked", row)
+
+
+def test_runs(tmp):
+    """Sixteen Abandoned worktrees of one run render as one question, in the owner's three-line format."""
+    d, home, a = run_fixture(tmp)
+    ab = [w for w in d["repos"][0]["worktrees"] if w.get("group") == "Abandoned"]
+    check("setup: 17 Abandoned worktrees", len(ab) == 17, [(w["path"], w.get("group")) for w in d["repos"][0]["worktrees"]])
+    run_dir = Path(tmp) / "runrun"
+    rows = M.build_rows(d, run_dir, "r1", "/nonexistent", home=home)
+    keys = sorted(r["key"] for r in rows["abandoned"])
+    rr = next((r for r in rows["abandoned"] if r.get("members")), {})
+    check("one run row plus the stand-alone row", len(keys) == 2 and rr.get("key") == f"run-navx-{RID}", keys)
+    check("the run row holds all 16 members", len(rr.get("members", [])) == 16)
+    prompts = sorted(p.name for p in (run_dir / "abandoned").glob("*.prompt.md"))
+    check("one row-writer prompt for the run, none per member", len(prompts) == 2 and f"run-navx-{RID}.prompt.md" in prompts, prompts)
+    pt = Path(rr["prompt"]).read_text()
+    check("the run prompt names every member and the record's reason", all(f"t{i:02d}" in pt for i in range(1, 17)) and "stall cap reached" in pt)
+    check("run options: Resume (conductor run), Investigate, Park", rr["options"] == [M.RUN_RESUME, M.INVESTIGATE, M.PARK], rr["options"])
+    base = dict(rr, handoffs=[], landed=False)
+    for st, want in (("planned", True), ("running", True), ("solo", True), ("done", False), ("stopped", False), (None, False)):
+        check(f"programme status {st}: conductor Resume {'offered' if want else 'not offered without a handoff'}",
+              (M.RUN_RESUME in M.run_options(dict(base, pstatus=st), rr["members"], rr["members"][0])) == want, st)
+    closed = M.run_options(dict(base, pstatus="done", handoffs=["/h.md"]), rr["members"], rr["members"][0])
+    check("closed programme with a handoff keeps the stand-alone handoff Resume", M.RUN_RESUME in closed, closed)
+    check("closed programme with no handoff defaults to Investigate",
+          M.default_recommendation(dict(base, pstatus="done", options=M.run_options(dict(base, pstatus="done"), rr["members"], rr["members"][0]))) == M.INVESTIGATE)
+    md = M.render(rows)
+    qs = re.findall(r"^## Q\d+ (.+?) ::", md, re.M)
+    check("exactly one question for the run, one for the solo worktree", len(qs) == 2 and sum("run " + RID in q for q in qs) == 1, qs)
+    sec = md[md.find("run " + RID + ": what happens"):]
+    i = [sec.find(x) for x in ("**Run mission:**", "**Status:**", "**Why it stopped:**")]
+    check("three lines in order", -1 not in i and i == sorted(i), i)
+    check("mission from the programme label, why from blocked_reason",
+          "Nav part two, the Search build (run search-build)" in sec and "**Why it stopped:** stall cap reached." in sec, sec[:400])
+    check("status is the least finished member (an untracked file: Partial -> Committed)", "**Status:** **Partial -> Committed**" in sec, sec[:400])
+    check("the member holding a file is named", "uncommitted or untracked files:** t03." in sec)
+    notes = dict(re.findall(r'<textarea data-note="([^"]+)"[^>]*hidden>([^<]*)</textarea>', md))
+    check("default for an unlanded run is Resume, complete the work, and flush all", notes.get(rr["key"]) == M.RUN_RESUME, notes)
+    first = re.search(r"^sub: (.*)$", md, re.M).group(1).split(". ")[0]
+    check("the first sentence states the call and its price", first.startswith("Sending this back untouched approves 2 decisions")
+          and "1 whole run covering 16 worktrees" in first and "1 thread in all" in first, first)
+    # A crash in grouping falls back to one row per worktree, not a failed brief.
+    real = M.group_runs
+    M.group_runs = lambda *x: 1 / 0
+    err = io.StringIO()  # the injected 1/0 is the only source of the fallback message: capture it, do not leak it
+    try:
+        with contextlib.redirect_stderr(err):
+            fb = M.build_rows(d, Path(tmp) / "runfb", "r2", "/nonexistent", home=home)
+    finally:
+        M.group_runs = real
+    check("grouping crash falls back to per-worktree rows", len(fb["abandoned"]) == 17 and not any(r.get("members") for r in fb["abandoned"]))
+    check("grouping crash is reported on stderr", "run grouping failed" in err.getvalue() and "ZeroDivisionError" in err.getvalue())
+
+
+def member(name, **kw):
+    m = {"key": f"wt-r-{name}-abc1234", "repo": "r", "name": name, "path": f"/x/{name}", "branch": f"ticket/{name}-{RID}",
+         "tip": "abc1234ff", "reason": "r", "detached": False, "dirty_files": [], "dirty_count": 0, "untracked_count": 0,
+         "commits": 1, "ahead_of_remote_default": 1, "handoffs": [], "closings": [], "delete_safe": False,
+         "options": [M.MERGE, M.PARK, M.DELETE], "recommendation": M.PARK}
+    m.update(kw)
+    return m
+
+
+def test_run_rows(tmp):
+    """Option order, the landed default, and a finished run as one line of the bulk question."""
+    full = M.make_run_row("r", RID, [member("a", branch=f"driver/{RID}", handoffs=["/h.md"]), member("b")], rec={"id": "x"})
+    check("option order: Merge and push, Resume, Investigate, Park",
+          full["options"] == [M.MERGE, M.RUN_RESUME, M.INVESTIGATE, M.PARK], full["options"])
+    landed = M.make_run_row("r", RID, [member("a"), member("b", untracked_count=1)], rec={"id": "x", "label": "L"}, landed=True)
+    check("landed run: Delete all offered, no Resume or Merge", landed["options"] == [M.RUN_DELETE, M.INVESTIGATE, M.PARK], landed["options"])
+    check("landed run defaults to Delete all", landed["recommendation"] == M.RUN_DELETE)
+    done = M.make_run_row("r2", "20261217T101118-md-editor-5c00", [member("c", ahead_of_remote_default=0, delete_safe=True),
+                                                                   member("d", ahead_of_remote_default=0, delete_safe=True)])
+    check("a stand-alone run whose every member deletes safely counts as landed", done["landed"] and done["recommendation"] == M.RUN_DELETE)
+    rows = sample_rows(tmp)
+    rows["abandoned"] = [landed, done]
+    md = M.render(rows)
+    notes = dict(re.findall(r'<textarea data-note="([^"]+)"[^>]*hidden>([^<]*)</textarea>', md))
+    check("the landed run with a left-over file keeps its own question, Delete all pre-ticked", notes.get(landed["key"]) == M.RUN_DELETE, notes)
+    check("the finished run joins the bulk question", done.get("bulk") == M.BULK_KEY and done["key"] not in notes)
+    check("its bulk line gives one status and All work complete",
+          "- r2 / run 20261217T101118-md-editor-5c00 - Status **Finished -> Pushed**: Mission: Driver run 20261217T101118-md-editor-5c00. "
+          "2 worktrees. Why it stopped: All work complete." in md, md[md.find("- r2 /"):][:300])
+    res = {landed["key"]: {"status": "deleted", "label": M.RUN_DELETE, "text": "a: Deleted. b: Deleted."},
+           done["key"]: {"status": "deleted", "label": M.RUN_DELETE, "text": "c: Deleted. d: Deleted."},
+           "push-r-0123456": {"status": "held", "label": M.HOLD, "text": "Held."}}
+    two = M.render(rows, results=res, consumed="r2-1")
+    check("the bulk question counts the run's worktrees, not its row",
+          "## Q1 Delete these finished worktrees? :: 2 worktrees" in md and "removes 2 folders" in md
+          and ": 2 worktrees whose work is done" in md, re.findall(r"^## Q1 .*|removes \d+ folders?|: \d+ worktrees? whose work", md, re.M))
+    check("round two: run rows become Your Qn answer", "## Your Q1 answer: Delete all of them :: 2 worktrees" in two
+          and f"Your Q3 answer: {M.RUN_DELETE}" in two, re.findall(r"^## Your .*", two, re.M))
+    res[done["key"]] = dict(A.run_outcome([({"key": "c", "name": "c"}, {"status": "deleted", "text": "Deleted."}),
+                                           ({"key": "d", "name": "d"}, {"status": "asked", "text": "Nothing ran."})]), label=M.RUN_DELETE)
+    mixed = M.render(rows, results=res, consumed="r2-2")
+    check("round two: a mixed run deletion in the bulk question never reads Left alone",
+          "## Your Q1 answer: Delete all of them" in mixed and "Left alone" not in mixed, re.findall(r"^## Your .*", mixed, re.M))
+    job = dict(member("j", branch="job/5371-job-inbox-triage-run"), never_moved=True, delete_safe=True, options=[M.PARK, M.DELETE])
+    check("a never-moved Job Inbox worktree keeps the Park default (the spec offers Delete, it does not default to it)",
+          M.default_recommendation(job) == M.PARK)
+    floor = dict(member("f", untracked_count=1), members=[member("f", untracked_count=1)], landed=False)
+    check("a status the floor replaces loses the clause written for it",
+          M.status_of(floor, {"Status": "Finished -> Pushed - all tickets are live"}) == ("Partial -> Committed", ""),
+          M.status_of(floor, {"Status": "Finished -> Pushed - all tickets are live"}))
+    pre = dict(member("e"), answer_path=None, delete_safe=True, options=[M.PARK, M.DELETE], recommendation=M.DELETE)
+    check("an answer saved against a per-worktree key still reads", M.read_answer(pre)[1] == M.DELETE)
+
+
+def test_ambiguous_run_match():
+    """Two programme records that both match a worktree: no run row, and no fallback to the branch's run ID."""
+    repo = {"path": "/x", "worktrees": []}
+    items = [(member(n), repo, {"path": f"/x/{n}", "branch": f"ticket/{n}-{RID}"}) for n in ("a", "b")]
+    recs = [{"run_id": RID, "id": "one", "branch": None, "work": set(), "status": "running"},
+            {"run_id": "other", "id": "two", "branch": None, "work": {"/x/a", "/x/b"}, "status": "running"}]
+    real = D.load_programmes
+    D.load_programmes = lambda home: {os.path.realpath("/x"): recs}
+    try:
+        out = M.group_runs(items, Path("/nonexistent"))
+    finally:
+        D.load_programmes = real
+    check("an ambiguous programme match keeps each worktree as its own row", len(out) == 2 and not any(r.get("members") for r in out),
+          [r.get("key") for r in out])
+    check("run_hits tells no match from two matches", len(D.run_hits(items[0][2], recs)) == 2 and D.run_hits({"path": "/y", "branch": "z"}, recs) == [])
+
+
+def test_landed_run_leftover(tmp):
+    """A landed conductor run whose ticket worktree holds a commit outside the landed work is not a landed row."""
+    a = os.path.join(tmp, "lr")
+    os.makedirs(a)
+    git(a, "init", "-q", "-b", "main")
+    open(os.path.join(a, "base.txt"), "w").write("base\n")
+    git(a, "add", ".")
+    git(a, "commit", "-qm", "base")
+    rid = "20261222T090000-land-ab12"
+    P = lambda n: os.path.join(tmp, "lr-wt", n)
+    git(a, "worktree", "add", "-q", "-b", "driver/" + rid, P("integ"), "main")
+    for t in ("t1", "t2"):
+        git(a, "worktree", "add", "-q", "-b", f"ticket/{t}-{rid}", P(t), "driver/" + rid)
+        open(os.path.join(P(t), t), "w").write(t)
+        git(P(t), "add", ".")
+        git(P(t), "commit", "-qm", t)
+        git(P("integ"), "merge", "-q", "--no-ff", "-m", "merge " + t, f"ticket/{t}-{rid}")
+    finished = git(P("integ"), "rev-parse", "HEAD")
+    git(a, "merge", "-q", "--no-ff", "-m", "land", "driver/" + rid)
+    landed = git(a, "rev-parse", "HEAD")
+    open(os.path.join(P("t1"), "scratch.txt"), "w").write("x\n")  # inside the landed work, but holds a file
+    open(os.path.join(P("t2"), "late"), "w").write("late\n")  # a commit after the run landed
+    git(P("t2"), "add", ".")
+    git(P("t2"), "commit", "-qm", "late")
+    home = Path(tmp) / "lrhome"
+    pd = home / ".claude" / "state" / "programmes" / "p"
+    pd.mkdir(parents=True)
+    (pd / "programme.json").write_text(json.dumps({"id": "p", "runs": [{
+        "id": "land", "repo": a, "status": "landed", "landed_sha": landed, "finished_tip": finished,
+        "run_dir": os.path.join(a, ".scratch", "driver-runs", rid), "branch": "driver/" + rid}]}))
+    (home / ".claude" / "cleanup").mkdir(parents=True)
+    ctx = {"now": __import__("time").time(), "sessions": [], "proc_cwds": [], "parked": {}, "self_cwd": "/nonexistent",
+           "orca_ok": True, "tmp": tmp}
+    r = D.process_repo(Path(a), {}, False, lambda r_, rows: [])
+    D.mark_nesting([r])
+    D.classify_all([r], ctx, D.load_programmes(home))
+    g = {w["branch"]: w.get("group") for w in r["worktrees"]}
+    check("setup: both tickets Abandoned", g.get(f"ticket/t1-{rid}") == g.get(f"ticket/t2-{rid}") == "Abandoned", g)
+    d = {"repos": [r], "groups": {}, "counts": {"repos": 1, "worktrees": len(r["worktrees"]), "fetch_failures": 0}}
+    rows = M.build_rows(d, Path(tmp) / "lrrun", "r1", "/nonexistent", home=home)
+    rr = next((x for x in rows["abandoned"] if x.get("members")), {})
+    check("a run with a member tip outside the landed work is not landed, and does not default to Delete all",
+          rr and not rr["landed"] and rr["recommendation"] != M.RUN_DELETE, (rr.get("landed"), rr.get("recommendation")))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp())
     test_abandoned_inputs(tmp)
@@ -364,6 +602,11 @@ def main():
     test_untrusted_text_cannot_escape(tmp)
     test_bulk(tmp)
     test_replay_v2(tmp)
+    test_standalone_work(tmp)
+    test_runs(tmp)
+    test_run_rows(tmp)
+    test_landed_run_leftover(tmp)
+    test_ambiguous_run_match()
     if FAILS:
         print(f"\nFAILED {len(FAILS)}: {FAILS}")
         sys.exit(1)

@@ -40,7 +40,16 @@ def commit(repo, name):
     git(repo, "commit", "-qm", name)
 
 
+def test_is_artefact():
+    for p in (".pytest_cache/v/x", "tools/travel/.pytest_cache/y", ".agent-surface/anything.json",
+              ".claude/rules/xcoach-front-desk.md", ".husky/_/h", "tsconfig.tsbuildinfo"):
+        check(f"is_artefact true: {p}", PA.is_artefact(Path(p).parts))
+    for p in (".scratch/shots/a.png", ".claude/rules/other.md"):
+        check(f"is_artefact false: {p}", not PA.is_artefact(Path(p).parts))
+
+
 def main():
+    test_is_artefact()
     tmp = os.path.realpath(tempfile.mkdtemp())
     a, origin = os.path.join(tmp, "a"), os.path.join(tmp, "a-origin.git")
     os.makedirs(a)
@@ -217,6 +226,34 @@ def main():
           any(x["name"] == "wt-orcafail" and "archive hook failed" in x["reason"] for x in rows["abandoned"]))
     md = MB.render(rows, True)
     check("rendered Pruned part says pruned, not would prune", "Pruned automatically" in md and "Would prune" not in md)
+
+    # recheck just before removal: a tip that moves, or an untracked file that appears, after classification
+    for n in ("movetip", "newfile"):
+        git(a, "worktree", "add", "-q", "-b", n, P(n), "main")
+    commit(P("movetip"), "m")
+    commit(P("newfile"), "n")
+    for n in ("movetip", "newfile"):
+        git(a, "merge", "--no-ff", "-q", "-m", "merge " + n, n)
+    git(a, "push", "-q", "origin", "main")
+    git(a, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    d4 = discover()
+    rp = lambda n: next(w for w in d4["repos"][0]["worktrees"] if w["path"] == P(n))
+    check("setup: movetip and newfile classify Pruned", rp("movetip")["group"] == rp("newfile")["group"] == "Pruned")
+    repo4 = d4["repos"][0]
+    for n in ("movetip", "newfile"):
+        rp(n)["tip"] = git(P(n), "rev-parse", "HEAD")
+    commit(P("movetip"), "late")  # tip moves after classification
+    open(os.path.join(P("newfile"), "late.txt"), "w").write("x")  # an untracked file appears
+    errs = {}
+    for n in ("movetip", "newfile"):
+        try:
+            PA.remove_one(repo4, rp(n), tools)
+        except RuntimeError as e:
+            errs[n] = str(e)
+    check("a worktree whose tip moved is not removed, and the error says the tip moved",
+          os.path.isdir(P("movetip")) and "tip moved" in errs.get("movetip", ""), errs)
+    check("a worktree that gained an untracked file is not removed, and the error says the tree is no longer clean",
+          os.path.isdir(P("newfile")) and "no longer clean" in errs.get("newfile", "") and "late.txt" in errs["newfile"], errs)
 
     print("\nFAILED: " + ", ".join(FAILS) if FAILS else "\nPASS")
     sys.exit(1 if FAILS else 0)

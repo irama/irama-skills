@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import discover as D  # noqa: E402
 import resume as RS  # noqa: E402
 
 DIFF_CAP = 400
@@ -33,6 +34,10 @@ ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
 PUSH_NOW, PUSH_LATER, HOLD = "Push now", "Push when the running work lands", "Hold, ask me again next cleanup"
 RESUME, MERGE, PARK, DELETE = "Resume from its handoff", "Merge and push", "Park for 30 days", "Delete"
 REMOVE_VOL, KEEP_VOL = "Remove this volume", "Keep it"
+# A run row (every Abandoned worktree of one driver or conductor run) has run-level roads, offered in this order.
+RUN_RESUME, RUN_DELETE, INVESTIGATE = "Resume, complete the work, and flush all", "Delete all", "Investigate"
+RUN_ORDER = [MERGE, RUN_RESUME, RUN_DELETE, INVESTIGATE, PARK]
+NO_DIFF = {"text": "", "lines": 0, "truncated": False, "stat": ""}
 HELD_STATES = {"waiting-on-user", "blocked"}
 LABELS = ["Mission", "Status", "Why it stopped", "Recommended"]
 OLD_LABELS = ["For you", "What the change does", "How far it got"]  # answers written before the v2 format still read
@@ -266,6 +271,10 @@ def closing_decides(row):
 
 
 def default_recommendation(row):
+    if row.get("members"):  # a run: Delete all once it landed, else finish it; Park only when the row writer says so
+        if row["landed"] and RUN_DELETE in row["options"]:
+            return RUN_DELETE
+        return RUN_RESUME if RUN_RESUME in row["options"] else INVESTIGATE
     if row["delete_safe"] and DELETE in row["options"]:
         if not row.get("never_moved") or row.get("classified_delete") or row.get("closings"):
             return DELETE
@@ -420,6 +429,162 @@ def write_prompt(row, run_dir):
     row["prompt"], row["answer_path"] = str(p), str(answer)
 
 
+def conductor_open(row):
+    """True when Resume can start `/conductor <programme>`: the record is a conductor run and its programme is still open.
+    A closed or unknown programme falls back to the stand-alone handoff Resume, or no Resume."""
+    return bool(row.get("conductor")) and row.get("pstatus") in RS.OPEN_STATUSES
+
+
+def run_options(row, members, lead):
+    """Merge and push, Resume, Delete, Investigate, Park: only the ones that apply, always in that order."""
+    opts = []
+    if not row["landed"] and (lead.get("branch") or "").startswith("driver/") and lead.get("commits") and not lead.get("detached"):
+        opts.append(MERGE)  # the run's integration branch carries every merged ticket
+    if not row["landed"] and (conductor_open(row) or row["handoffs"]):
+        opts.append(RUN_RESUME)
+    if row["delete_safe"] and all(DELETE in m["options"] for m in members):
+        opts.append(RUN_DELETE)
+    return opts + [INVESTIGATE, PARK]
+
+
+def make_run_row(repo, rid, members, rec=None, landed=False, titles=(), work=()):
+    """One row for every Abandoned worktree of one run. Members keep their own facts for apply's per-worktree safety path.
+    `landed`: the conductor's record says the run landed. A run whose every member deletes safely counts as landed too."""
+    members = sorted(members, key=lambda m: m["name"])
+    lead = next((m for m in members if (m.get("branch") or "").startswith("driver/")), members[0])
+    total = lambda k: sum(m.get(k) or 0 for m in members)
+    aheads = [m.get("ahead_of_remote_default") for m in members]
+    landed = bool(landed or all(m["delete_safe"] for m in members))
+    rec = rec or {}
+    if rec.get("label"):
+        mission = f"{rec['label']} (run {rec.get('id') or rid})."
+    else:
+        mission = ("Driver run building: " + "; ".join(titles) + ".") if titles else f"Driver run {rid}."
+    row = {"key": f"run-{slug(repo)}-{slug(rid)}", "run_id": rid, "repo": repo, "name": f"run {rid}",
+           "path": lead["path"], "branch": lead.get("branch"), "tip": lead.get("tip"), "detached": False,
+           "reason": f"{plural(len(members), 'worktree')} of one run, each Abandoned",
+           "dirty_files": [], "dirty_count": total("dirty_count"), "untracked_count": total("untracked_count"),
+           "commits": total("commits"), "ahead_of_remote_default": None if None in aheads else sum(aheads),
+           "last_commit_ts": max((m.get("last_commit_ts") or 0 for m in members), default=0), "log": "",
+           "handoffs": sorted({h for m in members for h in m.get("handoffs") or []}),
+           "closings": sorted({c for m in members for c in m.get("closings") or []}),
+           "session": None, "diff": NO_DIFF, "conductor": bool(rec), "programme": rec.get("programme"), "solo": bool(rec.get("solo")), "pstatus": rec.get("pstatus"), "work": rec.get("work") or list(work), "prun": rec.get("id"), "rstatus": rec.get("status"),
+           "landed": landed, "delete_safe": landed, "never_moved": False, "classified_delete": False,
+           "mission_facts": mission, "stopped_facts": rec.get("blocked_reason") or rec.get("last_event"),
+           "unique": [m["name"] for m in members if dirty_of(m)],
+           "members": [{k: v for k, v in m.items() if k not in ("diff", "session", "prompt", "answer_path")} for m in members]}
+    row["options"] = run_options(row, members, lead)
+    row["recommendation"] = default_recommendation(row)
+    return row
+
+
+def ticket_titles(repo, rid):
+    """The driver run's ticket titles, from its state.json in the main checkout (keys are ticket file paths)."""
+    main = next((x["path"] for x in repo["worktrees"] if x.get("is_main")), repo["path"])
+    try:
+        st = json.loads((Path(main) / ".scratch" / "driver-runs" / rid / "state.json").read_text())
+    except (OSError, ValueError):
+        return []
+    return [re.sub(r"^\d+[-_ ]*", "", Path(k).stem).replace("-", " ") for k in st if k != "_run"][:8]
+
+
+def standalone_work(repo, rid):
+    """A stand-alone driver run's work worktree path(s), from `_run.work` in its state.json in the main checkout."""
+    main = next((x["path"] for x in repo["worktrees"] if x.get("is_main")), repo["path"])
+    try:
+        w = json.loads((Path(main) / ".scratch" / "driver-runs" / rid / "state.json").read_text())["_run"].get("work")
+        return [os.path.realpath(x) for x in ([w] if isinstance(w, str) else w or []) if isinstance(x, str)]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return []
+
+
+def group_runs(items, home):
+    """(row, repo, w) Abandoned items -> rows, with every worktree of one run folded into one run row.
+    A conductor run matches by its record (discover.run_hits, one hit only); a stand-alone driver run, with no record hit, by run_id_of(branch)."""
+    progs = D.load_programmes(home)
+    out, runs = [], {}
+    for row, repo, w in items:
+        recs = progs.get(os.path.realpath(repo["path"]), [])
+        hits = D.run_hits(w, recs)
+        rec = hits[0] if len(hits) == 1 else None
+        # two matching records is ambiguous: keep the worktree on its own row, never fall back to the branch's run ID
+        rid = (rec.get("run_id") or rec.get("id")) if rec else None if hits else D.run_id_of(w.get("branch"))
+        if not rid:
+            out.append(row)
+            continue
+        g = runs.setdefault((repo["path"], rid), {"repo": repo, "rec": rec, "items": []})
+        g["items"].append((row, w))
+    for (_, rid), g in runs.items():
+        repo, rec = g["repo"], g["rec"]
+        landed = bool(rec) and all(D.tip_landed(repo, w, [rec]) for _, w in g["items"])  # every member tip in the landed work
+        out.append(make_run_row(Path(repo["path"]).name, rid, [r for r, _ in g["items"]], rec, landed,
+                                [] if rec and rec.get("label") else ticket_titles(repo, rid),
+                                [] if rec else standalone_work(repo, rid)))
+    return out
+
+
+RUN_PROMPT = """You write one row of a cleanup brief: one driver or conductor run whose {n} worktrees all look abandoned.
+The owner reads it cold, on a phone, with no memory of the work. Plain words, Australian spelling,
+no em dash, one idea per sentence. No commit SHAs or file paths unless the owner must act on one.
+
+Write at most 8 lines to {answer} with exactly these four labels, each starting a line:
+Mission: what the run set out to do, in one plain sentence.
+Status: start with exactly one of these keywords, copied character for character:
+  {statuses}.
+  Judge the whole run by its least finished worktree: an unlanded commit anywhere makes it unlanded.
+  Then, only if it adds something, " - " and one short clause, for example: Partial -> Committed - 14 of 18 tickets merged.
+Why it stopped: one short sentence, for example the run died on an API timeout, or it waits on the owner.
+Recommended: exactly one of: {options}.
+  Rules: {rules}
+
+Read only the inputs below and the files they name. Change nothing on disk except {answer}.
+
+## Facts
+Repo: {repo}. Run: {run}. {conductor}
+What it set out to do (from the record): {mission}
+Why it stopped (from the record): {stopped}
+Landed on the default branch: {landed}.
+
+## Its worktrees
+{members}
+
+## Handoff files that name a worktree of this run
+{handoffs}
+
+## Closing notes that name a worktree of this run
+{closings}
+
+Return the same lines you wrote, nothing else: 8 lines at most.
+If anything contradicts the assumptions above, stop and return what you saw verbatim rather than working around it.
+"""
+
+
+def write_run_prompt(row, run_dir):
+    """One row-writer prompt for the whole run, never one per member."""
+    d = run_dir / "abandoned"
+    d.mkdir(parents=True, exist_ok=True)
+    answer = d / f"{row['key']}.answer.md"
+    rules = [f'"{MERGE}" only when the run\'s integration branch is complete and the evidence shows its tests pass.']
+    if RUN_RESUME in row["options"]:
+        rules.append(f'"{RUN_RESUME}" when the run did not land and its work should be finished.')
+    if RUN_DELETE in row["options"]:
+        rules.append(f'"{RUN_DELETE}" when the run landed and nothing left in its worktrees is worth keeping.')
+    rules.append(f'"{INVESTIGATE}" when it is unclear what finished. "{PARK}" only when the evidence says the owner is coming back to it.')
+    members = "\n".join(
+        f"- {m['name']} on {m.get('branch') or 'no branch (detached)'}: {m['commits']} commit(s), "
+        f"{(m.get('dirty_count') or 0)} changed and {(m.get('untracked_count') or 0)} untracked file(s). {m['reason']}."
+        + (" Files: " + ", ".join(m["dirty_files"][:10]) if m.get("dirty_files") else "") for m in row["members"])
+    text = RUN_PROMPT.format(
+        n=len(row["members"]), answer=answer, statuses=", ".join(f'"{k}"' for k in STATUSES),
+        options=", ".join(f'"{o}"' for o in row["options"]), rules=" ".join(rules), repo=row["repo"], run=row["run_id"],
+        conductor=f"A conductor run of programme {row['programme']}." if row["conductor"] else "A stand-alone driver run.",
+        mission=row["mission_facts"], stopped=row["stopped_facts"] or "not recorded", landed="yes" if row["landed"] else "no",
+        members=members, handoffs="\n".join(row["handoffs"]) or "none", closings="\n".join(row["closings"]) or "none")
+    p = d / f"{row['key']}.prompt.md"
+    p.write_text(text)
+    row["prompt"], row["answer_path"] = str(p), str(answer)
+
+
 def running_row(repo, w):
     claims = [c for c in repo["claims"] if c.get("cwd") and under(c["cwd"], w["path"])
               and c.get("state") not in ("incomplete", "abandoned", "done", "released")]
@@ -435,6 +600,7 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
     rows = {"run_id": run_id, "brief_id": f"cleanup-{run_id}", "generated": time.strftime("%Y-%m-%d %H:%M"),
             "counts": d["counts"], "groups": d["groups"], "running": [], "pruned": [], "push": [], "abandoned": [],
             "skipped": [], "docker": docker_of(run_dir), "volumes": [], "pruned_done": bool(d.get("pruned_done")), "parked": 0, "landing_left": 0, "fetch_failed": []}
+    items = []
     for r in d["repos"]:
         if r["fetch_failed"]:
             rows["fetch_failed"].append(Path(r["path"]).name)
@@ -453,11 +619,16 @@ def build_rows(d, run_dir, run_id, self_cwd, home=None):
             elif g == "Skipped":
                 rows["skipped"].append({"name": Path(w["path"]).name, "repo": Path(r["path"]).name, "why": w["reason"]})
             elif g == "Abandoned":
-                row = abandoned_row(r, w, home, regs)
-                write_prompt(row, run_dir)
-                rows["abandoned"].append(row)
+                items.append((abandoned_row(r, w, home, regs), r, w))
         if r.get("push"):
             rows["push"].append(push_row(r, self_cwd))
+    try:
+        rows["abandoned"] = group_runs(items, home)
+    except Exception as e:  # the weekly run must still get a brief: fall back to one row per worktree
+        print(f"run grouping failed, so one row per worktree: {e!r}", file=sys.stderr)
+        rows["abandoned"] = [row for row, _, _ in items]
+    for row in rows["abandoned"]:
+        (write_run_prompt if row.get("members") else write_prompt)(row, run_dir)
     rows["volumes"] = []
     for v in rows["docker"].get("volumes", []):
         rec = REMOVE_VOL if v.get("recommendation") == "remove" else KEEP_VOL  # no inspection: Keep, as before
@@ -518,25 +689,72 @@ def facts_status(row):
     return "Partial -> Committed"
 
 
+def finish_rank(kw):
+    """Higher is less finished. A member with no work started never makes a run look less finished."""
+    return -1 if kw == "No work started" else STATUSES.index(kw)
+
+
+def run_floor(row):
+    """A run's status from its members' git facts: its least finished member. A landed run's commits are on the remote."""
+    ks = [facts_status(dict(m, ahead_of_remote_default=0) if row["landed"] else m) for m in row["members"]]
+    return max(ks, key=finish_rank)
+
+
 def status_of(row, got):
-    """(keyword, clause). The keyword must be one of STATUSES; anything else falls back to the facts."""
+    """(keyword, clause). The keyword must be one of STATUSES; anything else falls back to the facts.
+    A run never reads more finished than its least finished member."""
     s = re.sub(r"\s*(\u2192|=>|-+>)\s*", " -> ", (got.get("Status") or "").replace("*", "")).strip()
+    kw, clause = facts_status(row), ""
     for k in STATUSES:
         if s.lower().startswith(k.lower()):
-            return k, s[len(k):].lstrip(" -:,.\u2013\u2014").rstrip()
-    return facts_status(row), ""
+            kw, clause = k, s[len(k):].lstrip(" -:,.\u2013\u2014").rstrip()
+            break
+    if row.get("members"):
+        floor = run_floor(row)
+        if not got.get("Status") or finish_rank(floor) > finish_rank(kw):
+            kw, clause = floor, ""  # the clause was written for the rejected keyword
+    return kw, clause
 
 
 def is_finished(row, rec, kw):
     """Joins the bulk Delete question: Delete is recommended and safe, nothing uncommitted is lost, and the
     Status keyword says the work finished or never started. Everything else is an edge case with its own question."""
-    return (rec == DELETE and row["delete_safe"] and not dirty_of(row)
+    return (rec in (DELETE, RUN_DELETE) and row["delete_safe"] and not dirty_of(row)
             and (kw.startswith("Finished") or kw == "No work started"))
 
 
-def mission_of(got):
+def mission_of(got, row=None):
     m = (got.get("Mission") or "").strip()
-    return m if m and not m.lower().startswith("unknown") else "Not found: no session, handoff or closing note names it."
+    if m and not m.lower().startswith("unknown"):
+        return m
+    return (row or {}).get("mission_facts") or "Not found: no session, handoff or closing note names it."
+
+
+def stopped_of(got, row):
+    w = got.get("Why it stopped") or row.get("stopped_facts")
+    return w.rstrip(".") + "." if w else "Unknown. Cleanup saw: " + row["reason"] + "."
+
+
+def run_costs(row):
+    """Each run road's cost, benefit and likelihood. Resume, Merge and Investigate act once for the run."""
+    n, dirty = len(row["members"]), dirty_of(row)
+    why = {}
+    if MERGE in row["options"]:
+        why[MERGE] = (f"merges the run's integration branch ({plural(ahead(row), 'commit')} across the run) once, after the merge "
+                      "gates and review, then pushes. The gates refuse it if its tests fail")
+    if RUN_RESUME in row["options"]:
+        why[RUN_RESUME] = ("costs 1 new thread for the whole run, never one per worktree. It finishes the remaining work, "
+                           + "lands it and then flushes it to production. "
+                           + "Likely to help when the run stopped on an error, not a wrong design")
+    if RUN_DELETE in row["options"]:
+        why[RUN_DELETE] = (f"removes all {plural(n, 'worktree')} and their branches. Each tip is tagged first and secret files are moved aside"
+                           + (f", but {plural(dirty, 'uncommitted or untracked file')} are lost" if dirty else ", so no commit is lost")
+                           + ". Certain: the folders and branches are removed")
+    why[INVESTIGATE] = ("costs 1 read-only thread for the whole run. It reads the run, its worktrees and logs, changes no file, "
+                        "and writes a closing note with what finished and the road it recommends")
+    why[PARK] = (f"costs nothing: no file changes in any of the {plural(n, 'worktree')} for 30 days. Buys time to decide. "
+                 "Certain: the run comes back when the park ends")
+    return why
 
 
 def choices(key, opts, rec, why=None):
@@ -657,13 +875,17 @@ def outcome_md(r):
     return out
 
 
+def counts(r):
+    """Outcomes per status: a run row carries one per member, any other row is its own status once."""
+    return r.get("counts") or {r["status"]: 1}
+
+
 def results_call(results):
     """The call and its price, in one sentence: what cleanup did with the returned brief."""
-    n = lambda st: sum(r["status"] == st for r in results.values())
+    n = lambda st: sum(counts(r).get(st, 0) for r in results.values())
     files = sum(len(r.get("kept") or []) for r in results.values())
-    dele = [r for r in results.values() if r["status"] == "deleted"]
     parts = [(n("parked"), f"parked {n('parked')} (nothing on disk changed)"),
-             (len(dele), f"deleted {len(dele)} (each tagged first, so its commits stay restorable, with {plural(files, 'secret file')} moved aside)"),
+             (n("deleted"), f"deleted {n('deleted')} (each tagged first, so its commits stay restorable, with {plural(files, 'secret file')} moved aside)"),
              (n("held"), f"held {n('held')}"), (n("none"), f"left {n('none')} alone"),
              (n("asked"), f"asked you about {n('asked')}"),
              (n("pushed"), f"pushed {n('pushed')} repo(s) after a range check"),
@@ -672,7 +894,8 @@ def results_call(results):
              (n("launched"), f"started {n('launched')} thread(s) in Orca from handoffs"),
              (n("bubble"), f"started no thread for {n('bubble')} resume row(s) and sent each as a done bubble with its command"),
              (n("volume removed"), f"removed {n('volume removed')} Docker volume(s) you ticked"), (n("kept"), f"kept {n('kept')} Docker volume(s)"),
-             (n("unsupported"), f"did nothing for {n('unsupported')} that cleanup cannot run")]
+             (n("unsupported"), f"did nothing for {n('unsupported')} that cleanup cannot run"),
+             (n("partly done"), f"finished part of {n('partly done')} run(s), with each worktree's outcome on its row")]
     parts = [t for c, t in parts if c] or ["did nothing"]
     bad = n("failed") + n("refused")
     return "Cleanup " + ", ".join(parts) + (f", and could not finish {bad}" if bad else "") + ("" if any(n(x) for x in ("pushed", "merged", "merged and pushed")) else "; nothing was pushed or merged") + "."
@@ -688,22 +911,29 @@ def status_md(kw, clause):
     return f"**{kw}**" + (f" - {plain(clause)}" if clause else "")
 
 
+def fin_count(fin):
+    """Worktrees in the bulk question: a run row counts each of its members."""
+    return sum(len(a.get("members") or [a]) for a, *_ in fin)
+
+
 def bulk_md(fin, results):
     """Q1: every finished worktree, one line each, one tick for all of them."""
-    lines = "".join(f"- {plain(a['repo'])} / {plain(a['name'])} - Status **{kw}**: Mission: {plain(mission_of(got))}"
-                    + (f" {plain(clause)}" if clause else "")
+    n = fin_count(fin)
+    lines = "".join(f"- {plain(a['repo'])} / {plain(a['name'])} - Status **{kw}**: Mission: {plain(mission_of(got, a))}"
+                    + (f" {plain(clause)}" if clause and not a.get("members") else "")
+                    + (f" {plural(len(a['members']), 'worktree')}. Why it stopped: All work complete." if a.get("members") else "")
                     + (f" **What ran:** {plain(results[a['key']]['text'])}" if results and a["key"] in results else "") + "\n"
                     for a, got, (kw, clause) in fin)
     if results:
         ran = [results[a["key"]] for a, _, _ in fin if a["key"] in results]
-        label = BULK_DELETE if any(r.get("status") == "deleted" for r in ran) else "Left alone"
-        head = f"## Your Q1 answer: {label} :: {plural(len(fin), 'worktree')}\n"
+        label = BULK_DELETE if any(counts(r).get("deleted") for r in ran) else "Left alone"
+        head = f"## Your Q1 answer: {label} :: {plural(n, 'worktree')}\n"
     else:
-        head = f"## Q1 Delete these finished worktrees? :: {plural(len(fin), 'worktree')}\n"
+        head = f"## Q1 Delete these finished worktrees? :: {plural(n, 'worktree')}\n"
     body = ("Each one is finished or never started, its commits (if any) are safe, and it has no uncommitted file. "
             "Orca will not let these threads remove their own worktrees, so they wait here. Untick to keep them all for next cleanup.\n\n" + lines)
     tick = "" if results else "\n" + choices(BULK_KEY, [BULK_DELETE], BULK_DELETE, {BULK_DELETE: (
-        f"removes {plural(len(fin), 'folder')} and their branches. Each tip is tagged first and secret files are moved aside, "
+        f"removes {plural(n, 'folder')} and their branches. Each tip is tagged first and secret files are moved aside, "
         "so nothing is lost for good")})
     return head + body + tick
 
@@ -723,8 +953,13 @@ def render(rows, read_only=False, results=None, consumed=None):
     edge = [(a, got, rec, st) for a, (got, rec), st in zip(ab, answers, status) if not a.get("bulk")]
     n_commits = sum(len(p["commits"]) for p in pu)
     tally = {o: sum(p["recommendation"] == o for p in pu) for o in (PUSH_NOW, PUSH_LATER, HOLD)}
-    roads = {o: sum(a["recommendation"] == o for a in ab) for o in (RESUME, MERGE, PARK, DELETE)}
-    road_txt = ", ".join(f"{n} {o.split(' ')[0].lower()}" for o, n in roads.items() if n) or "none"
+    roads = {}
+    for a in ab:  # a run's Resume and Delete all count with the worktree roads of the same verb
+        v = a["recommendation"].split(" ")[0].rstrip(",").lower()
+        roads[v] = roads.get(v, 0) + 1
+    road_txt = ", ".join(f"{n} {v}" for v, n in roads.items()) or "none"
+    run_rows = [a for a in ab if a.get("members")]
+    resumes = sum(a["recommendation"] == RUN_RESUME for a in run_rows)
     vols = rows.get("volumes", [])
     vbulk = [v for v in vols if v.get("bulk")]
     decisions = len(pu) + len(edge) + bool(fin) + bool(vbulk) + len(vols) - len(vbulk)
@@ -734,12 +969,15 @@ def render(rows, read_only=False, results=None, consumed=None):
     c = rows["counts"]
     pushed = {o: sum(len(p["commits"]) for p in pu if p["recommendation"] == o) for o in (PUSH_NOW, PUSH_LATER)}
     merged = sum(ahead(a) for a in ab if a["recommendation"] == MERGE)
+    rows_txt = (f"{plural(len(ab), 'abandoned row')} ({plural(len(run_rows), 'whole run')} covering "
+                f"{plural(sum(len(a['members']) for a in run_rows), 'worktree')})" if run_rows else plural(len(ab), 'abandoned worktree'))
     # The call and its price, in numbers: the sub line's first sentence and the verdict both carry it.
     call = (f"Sending this back untouched approves {plural(decisions, 'decision')}: push {plural(tally[PUSH_NOW], 'repo')} now "
             f"({plural(pushed[PUSH_NOW], 'commit')} to the remote), push {tally[PUSH_LATER]} after their running work lands "
             f"({plural(pushed[PUSH_LATER], 'commit')}), hold {tally[HOLD]}, and {road_txt} for the "
-            f"{plural(len(ab), 'abandoned worktree')}" + (f" (the merges ship {plural(merged, 'commit')})" if roads[MERGE] else "")
-            + (f", {len(fin)} of the deletes in one question" if fin else "")
+            f"{rows_txt}" + (f" (the merges ship {plural(merged, 'commit')})" if roads.get("merge") else "")
+            + (f" (each run resume starts 1 thread that finishes the run and flushes it to production, {plural(resumes, 'thread')} in all)" if resumes else "")
+            + (f", the {plural(fin_count(fin), 'finished worktree')} in one question" if fin else "")
             + (f", and remove {plural(len(vbulk), 'unused Docker volume')} for good" if vbulk else "") + ".")
     if results:
         call = results_call(results)
@@ -765,7 +1003,7 @@ What is ready to push?
 : {plural(len(pu), 'repo')} hold {plural(n_commits, 'unpushed commit')} on local main, one question per repo, because a push ships the whole of main.
 
 Which worktrees are finished?
-: {plural(len(fin), 'worktree')} whose work is done or never started, in one question: delete them all.
+: {plural(fin_count(fin), 'worktree')} whose work is done or never started, in one question: delete them all.
 
 What looks abandoned?
 : {plural(len(edge), 'edge case')}, one question each: {plural(len(edge), 'worktree')} that need a real decision.
@@ -834,6 +1072,17 @@ Cleanup {verb} these without asking, because each one passed the prune guards an
 Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a handoff. Pick one road per row. Delete is never recommended where it loses a commit nobody has read.
 """)
     for a, got, rec, (kw, clause) in edge:
+        if a.get("members"):  # one question for the whole run, in the owner's three-line format
+            md.append(answered(results, a["key"], q, f"{plain(a['repo'])} / {plain(a['name'])}: what happens to the whole run?",
+                               plural(len(a["members"]), "worktree")))
+            md.append(f"**Run mission:** {plain(mission_of(got, a))}\n")
+            md.append(f"**Status:** {status_md(kw, clause)}\n")
+            md.append(f"**Why it stopped:** {plain(stopped_of(got, a))}\n")
+            if a["unique"]:
+                md.append("**Worktrees holding uncommitted or untracked files:** " + ", ".join(map(plain, a["unique"])) + ".\n")
+            md.append(outcome_md(results[a["key"]]) if results else choices(a["key"], a["options"], rec, run_costs(a)))
+            q += 1
+            continue
         md.append(answered(results, a["key"], q, f"{plain(a['repo'])} / {plain(a['name'])}: what happens to it?", plain(a['branch'] or 'detached')))
         md.append(f"**Thread mission:** {plain(mission_of(got))}\n")
         md.append(f"**Status:** {status_md(kw, clause)}\n")

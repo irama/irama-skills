@@ -6,7 +6,7 @@
 
 **Blocked by:** 05 (run rows and the Investigate option).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## What to do
 

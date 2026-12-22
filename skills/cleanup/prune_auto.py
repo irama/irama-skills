@@ -37,7 +37,7 @@ def real_orca():
     return D.load_orca(SimpleNamespace(no_orca=False, orca_json=None))
 
 
-def fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn):
+def fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn, programmes=None):
     """Rebuild this repo's facts and classification now (no fetch). Returns the worktree's fresh row or None."""
     orca, ok = orca_fn()
     r = D.process_repo(Path(repo["path"]), orca, False, claims_fn)
@@ -50,7 +50,7 @@ def fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn):
         old = next((o for o in repo["worktrees"] if o["path"] == x["path"]), None)
         x["has_nested"] = x["has_nested"] or bool(old and old.get("has_nested"))
         x["nested_in"] = x.get("nested_in") or (old or {}).get("nested_in")
-    D.classify_all([r], ctx_fn(ok))
+    D.classify_all([r], ctx_fn(ok), programmes)
     row = next((x for x in r["worktrees"] if x["path"] == w["path"]), None)
     if row and row.get("nested_in") and row["nested_in"] not in {x["path"] for x in r["worktrees"]}:
         # the parent lives in another repo, so the Running-parent guard cannot be re-checked here: keep it
@@ -72,12 +72,13 @@ def remote_branch_safe(main, branch, default):
 
 
 ARTEFACT_DIRS = {"node_modules", ".next", "dist", "build", ".cache", "__pycache__", ".venv", "venv", ".turbo", "coverage",
-                 ".next-test", "playwright-report", "test-results", ".pnpm-store", ".vitest", ".temp"}
+                 ".next-test", "playwright-report", "test-results", ".pnpm-store", ".vitest", ".temp", ".pytest_cache"}
 # Files and folders a tool writes again on the next install, build or test run.
 ARTEFACT_FILES = {".DS_Store", "next-env.d.ts"}
 ARTEFACT_SUFFIXES = (".pyc", ".tsbuildinfo")
-ARTEFACT_PATHS = {(".husky", "_"), (".agent-surface", "conformance.json"), (".agent-surface", "vitest.json"),
-                  ("reports", "mutation")}
+# `.claude/rules/xcoach-front-desk.md` is written into every checkout by the xcoach plugin.
+ARTEFACT_PATHS = {(".husky", "_"), (".agent-surface",), ("reports", "mutation"),
+                  (".claude", "rules", "xcoach-front-desk.md")}
 
 
 def is_artefact(parts):
@@ -130,6 +131,13 @@ def remove_one(repo, w, tools):
     """Remove one worktree. Returns (did_text, result dict) or raises RuntimeError(error text)."""
     main = next((x["path"] for x in repo["worktrees"] if x.get("is_main")), repo["path"])
     path, branch, did = w["path"], w["branch"], []
+    if w.get("group") == "Pruned":  # the classification is minutes old: re-read just before the destructive call
+        tip = D.out(path, "rev-parse", "HEAD")
+        rc, st = D.git(path, "status", "--porcelain")
+        if tip != w.get("tip"):
+            raise RuntimeError(f"kept: its tip moved since classification ({str(w.get('tip'))[:8]} to {str(tip)[:8]})")
+        if rc != 0 or st.strip():
+            raise RuntimeError("kept: its working tree is no longer clean (status: " + (st.strip().splitlines()[0] if st.strip() else "failed") + ")")
     bad = unsafe_ignored(main, path)
     if bad:
         raise RuntimeError("kept: it holds ignored files that exist nowhere else (" + ", ".join(bad[:3]) + "); check them, then remove by hand")
@@ -170,7 +178,7 @@ def remove_one(repo, w, tools):
     return "; ".join(did), res
 
 
-def prune_auto(d, ctx_fn, orca_fn=real_orca, claims_fn=None, tools=None, dry_run=False, ready_too=False):
+def prune_auto(d, ctx_fn, orca_fn=real_orca, claims_fn=None, tools=None, dry_run=False, ready_too=False, programmes=None):
     """ctx_fn(orca_ok) -> fresh liveness context. Mutates d; returns {"pruned": [...], "failed": [...], "skipped": [...]}."""
     tools = tools or real_tools()
     claims_fn = claims_fn or D.load_claims(Path.home())
@@ -180,7 +188,7 @@ def prune_auto(d, ctx_fn, orca_fn=real_orca, claims_fn=None, tools=None, dry_run
             if not (w["group"] == "Pruned" or (ready_too and w["group"] == "Ready") or (w["group"] == "Landing" and w.get("landing_action") == "remove")):
                 continue
             name = f"{Path(repo['path']).name}/{Path(w['path']).name}"
-            fresh = fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn)  # liveness may have changed in minutes
+            fresh = fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn, programmes)  # liveness may have changed in minutes
             if fresh is None or not (fresh["group"] == "Pruned" or (fresh["group"] == "Landing" and fresh.get("landing_action") == "remove")):
                 why = "folder gone" if fresh is None else f"{fresh['group']}: {fresh['reason']}"
                 if fresh is not None:
@@ -220,7 +228,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     d = json.loads(Path(a.discover_json).read_text())
     home = Path.home()
-    res = prune_auto(d, lambda ok: D.build_ctx(home, ok, a.self_cwd), dry_run=a.dry_run)
+    res = prune_auto(d, lambda ok: D.build_ctx(home, ok, a.self_cwd), dry_run=a.dry_run,
+                     programmes=D.load_programmes(home))
     if not a.dry_run:
         Path(a.discover_json).write_text(json.dumps(d, indent=1))
     verb = "would remove" if a.dry_run else "removed"

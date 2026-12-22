@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "discover.py")
@@ -51,6 +53,76 @@ def make_repo(path, origin=None):
 def refs(repo):
     # origin/HEAD is a symref that follows origin/main, so it is left out.
     return git(repo, "for-each-ref", "--format=%(if)%(symref)%(then)%(else)%(refname) %(objectname)%(end)")
+
+
+def test_landed():
+    """A squash-landed conductor run: its worktrees read as Pruned by the run record, never by git history."""
+    sys.path.insert(0, HERE)
+    import discover as D
+    tmp = os.path.realpath(tempfile.mkdtemp())
+    home = Path(tmp, "home")
+    a = os.path.join(tmp, "a")
+    make_repo(a, os.path.join(tmp, "a-origin.git"))
+    rid = "20261222T100000-demo-ab12"
+    P = lambda n: os.path.join(tmp, "wt-" + n)
+    git(a, "worktree", "add", "-q", "-b", "driver/" + rid, P("integ"), "main")
+    commit(P("integ"), "f")
+    for t in ("t1", "t2"):  # each ticket is cut from the integration branch, rewrites f, and merges back
+        git(a, "worktree", "add", "-q", "-b", f"ticket/{t}-{rid}", P(t), "driver/" + rid)
+        open(os.path.join(P(t), "f"), "w").write(t)
+        git(P(t), "commit", "-qam", t)
+        git(P("integ"), "merge", "-q", "--no-ff", "-m", "merge " + t, f"ticket/{t}-{rid}")
+    open(os.path.join(P("integ"), "f"), "w").write("final")  # the integration branch rewrites f again after the last ticket
+    git(P("integ"), "commit", "-qam", "final")
+    finished = git(P("integ"), "rev-parse", "HEAD")
+    git(a, "merge", "--squash", "-q", "driver/" + rid)
+    git(a, "commit", "-qm", "land " + rid)
+    git(a, "push", "-q", "origin", "main")
+    git(a, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    landed = git(a, "rev-parse", "HEAD")
+    ctx = {"now": time.time(), "sessions": [], "proc_cwds": [], "parked": [], "self_cwd": "/nonexistent",
+           "orca_ok": True, "tmp": tmp}
+
+    def groups(*records):
+        pj = home / ".claude" / "state" / "programmes" / "p" / "programme.json"
+        pj.parent.mkdir(parents=True, exist_ok=True)
+        pj.write_text(json.dumps({"runs": list(records)}))
+        r = D.process_repo(Path(a), {}, False, lambda r_, rows: [])
+        D.mark_nesting([r])
+        D.classify_all([r], ctx, D.load_programmes(home))
+        return {w["branch"]: w["group"] for w in r["worktrees"]}
+
+    rec = {"id": "demo", "repo": a, "branch": "driver/" + rid, "run_dir": os.path.join(tmp, "runs", rid),
+           "status": "landed", "landed_sha": landed, "finished_tip": finished}
+    tk = [f"ticket/t1-{rid}", f"ticket/t2-{rid}"]
+    g = groups(rec)
+    check("squash-landed run: ticket and integration worktrees are Pruned",
+          all(g[b] == "Pruned" for b in tk + ["driver/" + rid]), g)
+    g = groups(dict(rec, status="blocked"))
+    check("same fixture with status blocked: Abandoned", all(g[b] == "Abandoned" for b in tk), g)
+    g = groups(dict(rec, finished_tip=None), {"id": "old", "repo": a, "status": "landed", "landed_sha": landed})
+    check("record missing finished_tip, and a bare record with no run_dir: fall back to git (Abandoned), no crash",
+          all(g[b] == "Abandoned" for b in tk), g)
+    g = groups(rec, dict(rec, id="demo-again"))
+    check("two runs with the same run id in one repo: no match", all(g[b] == "Abandoned" for b in tk), g)
+    check("run id foo does not match branch ticket/x-bar-foo",
+          D.run_id_of("ticket/x-bar-foo") is None
+          and D.landed_match({"path": a, "has_origin": True, "default_branch": "main"},
+                             {"branch": "ticket/x-bar-foo", "path": P("none")},
+                             [{"run_id": "foo", "branch": None, "work": [], "status": "landed", "landed_sha": landed,
+                               "run_dir": "/x/foo", "finished_tip": finished}]) is None)
+    check("run_id_of reads the generated shape only",
+          D.run_id_of(f"ticket/cf-02-{rid}") == rid and D.run_id_of("driver/" + rid) == rid
+          and D.run_id_of("ticket/x-20261222T100000-ab12") is None and D.run_id_of(None) is None)
+    check("run_id_of accepts `.` and `_` in the slug the generator keeps",
+          D.run_id_of("ticket/cf-02-20261222T100000-my_run.v2-ab12") == "20261222T100000-my_run.v2-ab12"
+          and D.run_id_of("driver/20261222T100000-a.b-0f3c") == "20261222T100000-a.b-0f3c"
+          and D.run_id_of("ticket/x_20261222T100000-ab12") is None
+          and D.run_id_of("ticket/x-20261222T100000-a_b-zz12") is None)
+    commit(P("t1"), "extra")
+    g = groups(rec)
+    check("a ticket tip with one extra commit stays Abandoned; its sibling stays Pruned",
+          g[tk[0]] == "Abandoned" and g[tk[1]] == "Pruned", g)
 
 
 def main():
@@ -176,6 +248,7 @@ def main():
         check("latest_cwd gz -> last cwd", dm.latest_cwd(gz) == "/last", dm.latest_cwd(gz))
         check("latest_cwd plain -> last cwd", dm.latest_cwd(pl) == "/last")
 
+    test_landed()
     print("PASS" if not FAILS else f"FAILED: {FAILS}")
     return 1 if FAILS else 0
 

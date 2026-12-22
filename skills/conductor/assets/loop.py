@@ -140,6 +140,8 @@ def op_start_run(p, a):
     r.update(status="running", run_dir=a["run_dir"])
     r.pop("leases_released", None)  # a resumed run claims afresh; a later block releases again
     r.pop("leases_abandoned", None)
+    if r.get("resume_session_id"):  # an API-error retry: the attempt resumes that session
+        a["attempt"]["resume_session_id"] = r.pop("resume_session_id")
     for x in p.get("leftovers", []):  # programme-run.json carries them to this run
         if x.get("to") == r["id"] and not x.get("consumed"):
             x["consumed"] = a["attempt"]["id"]
@@ -167,6 +169,28 @@ def op_start_event(p, a):
     if p.get("_capped"):
         return p
     return A.op_attempt_new(p, {"attempt": a["attempt"]})
+
+
+API_RETRY_CAP = 2  # API-error resumes per run; EXCEPTION_CAP counts exception sessions, not these
+LOG_TAIL = 256 * 1024
+
+
+def api_error_session(a, log_path):
+    """The session id when the attempt's log ends in a Claude API-error result for that session,
+    else None. Reads the tail only; any parse failure means "not an API error"."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - LOG_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        last = next(ln for ln in reversed(lines) if ln.strip())
+        o = json.loads(last)
+    except (OSError, StopIteration, ValueError):
+        return None
+    if isinstance(o, dict) and o.get("terminal_reason") == "api_error" and o.get("session_id") \
+            and o["session_id"] == a.get("session_id"):
+        return o["session_id"]
+    return None
 
 
 def op_settle(p, a):
@@ -494,6 +518,8 @@ def settle(pid, p, root):
             fin = read_json(Path(a.get("run_dir") or "") / "finished.json") if a.get("run_dir") else None
             if never_started:
                 args["run_status"] = "waiting"  # the loop died before the supervisor: start it again
+                if a.get("resume_session_id"):  # a retry that never spawned: the next attempt still resumes it
+                    args["run_fields"] = {"resume_session_id": a["resume_session_id"]}
             elif fin and fin.get("attempt") == a["id"]:
                 decided = [f for f in fin.get("findings") or [] if is_decision(f.get("text"))]
                 plain = [f for f in fin.get("findings") or [] if not finding_needs_judgement(f.get("text"))
@@ -518,6 +544,10 @@ def settle(pid, p, root):
                 else:
                     detail = fin.get("needs") or "blocked tickets: " + ", ".join(fin.get("blocked_tickets") or [])
                     args["events"].append({"kind": "needs", "run": r["id"], "detail": detail})
+            elif (sid := api_error_session(a, P._paths(root, pid)[0] / "attempts" / f"{a['id']}.log")) \
+                    and r.get("api_retries", 0) < API_RETRY_CAP:
+                args["run_status"] = "waiting"  # resume the same session: no stall, no exception session
+                args["run_fields"] = {"api_retries": r.get("api_retries", 0) + 1, "resume_session_id": sid}
             else:
                 args["events"] = [{"kind": "stall", "run": r["id"], "detail":
                                    f"run attempt {a['id']} {a['status']} ({a.get('reason')}) with no finished.json"}]
@@ -566,7 +596,54 @@ def worktrees(repo):
     return out
 
 
-CACHE_DIRS = {"node_modules", ".next", "__pycache__", ".turbo", "dist", ".pytest_cache"}
+def _load_cleanup(name, attr):
+    """One name from the cleanup skill, or None when it cannot load. Built from this file's real path,
+    because launchd runs the loop with no working folder."""
+    cleanup = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "cleanup")
+    if cleanup not in sys.path:
+        sys.path.insert(0, cleanup)
+    try:
+        return getattr(__import__(name), attr)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_is_artefact():
+    """The cleanup skill's one list of rebuildable files. None when it cannot load: unique_files then fails closed."""
+    return _load_cleanup("prune_auto", "is_artefact")
+
+
+def _unreadable_programme(root):
+    """True when any programme file under the state root fails to open (all_programmes skips those)."""
+    base = P.state_root(root)
+    if not base.is_dir():
+        return False
+    for d in base.iterdir():
+        if d.name.startswith(".") or not (d / "programme.json").exists():
+            continue
+        try:
+            P.open_programme(d.name, root)
+        except Exception:  # noqa: BLE001 - any failure to read counts: ownership then fails closed
+            return True
+    return False
+
+
+def _name_matched_branches(repo, r, root):
+    """Local `ticket/*-<run_id>` branches of this run, found by name because the driver records no
+    branch per ticket. Only when run_id has the generated shape (cleanup's run_id_of) and no other run
+    for the same repo in any programme has it: a short or reused id would match another run's branches."""
+    rid = os.path.basename((r.get("run_dir") or "").rstrip("/"))
+    run_id_of = _load_cleanup("discover", "run_id_of")
+    if not rid or run_id_of is None or run_id_of(rid) != rid or _unreadable_programme(root):
+        return set()
+    real = os.path.realpath(repo)
+    n = sum(1 for p in all_programmes(root) for x in p.get("runs", [])
+            if os.path.realpath(x.get("repo") or "") == real
+            and os.path.basename((x.get("run_dir") or "").rstrip("/")) == rid)
+    if n != 1:
+        return set()
+    out = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/ticket/") or ""
+    return {b for b in out.splitlines() if b.endswith("-" + rid)}
 
 
 def unique_files(wt):
@@ -576,17 +653,30 @@ def unique_files(wt):
                        capture_output=True, text=True)
     if r.returncode != 0:
         return ["(git status failed)"]
+    is_artefact = _load_is_artefact()
+    if is_artefact is None:
+        return ["(artefact list not loadable)"]
     out = []
     for e in r.stdout.split("\0"):
         if e[:3] not in ("?? ", "!! "):
             continue
         rel = e[3:].rstrip("/")
-        parts = rel.split("/")
-        if CACHE_DIRS & set(parts) or rel.endswith(".pyc"):
-            continue
-        if any(os.path.islink(os.path.join(wt, *parts[:i + 1])) for i in range(len(parts))):
-            continue
-        out.append(rel)
+        cands = [rel]
+        full = os.path.join(wt, rel)
+        if e.endswith("/") and os.path.isdir(full) and not os.path.islink(full):
+            # git lists an all-ignored folder as one entry: judge the files inside it (as prune_auto.folder_is_safe does)
+            cands = []
+            for dp, dns, fns in os.walk(full):
+                here = os.path.relpath(dp, wt).split(os.sep)
+                dns[:] = [d for d in dns if not is_artefact(tuple(here + [d]))]
+                cands += ["/".join(here + [f]) for f in fns]
+        for c in cands:
+            parts = c.split("/")
+            if is_artefact(tuple(parts)):
+                continue
+            if any(os.path.islink(os.path.join(wt, *parts[:i + 1])) for i in range(len(parts))):
+                continue
+            out.append(c)
     return out
 
 
@@ -616,7 +706,7 @@ LEASE_WAIT = 30.0  # seconds release_leases waits for the claims lock (tests sho
 def cleanup(pid, r, root):
     """Remove the run's ticket worktrees and branches, the run worktree and driver/<run-id>, then
     `git worktree prune`. Runs only after `landed_sha` is stored. Only branches the run recorded
-    (state.json ticket branches, the integration branch) are candidates, and one goes only when its
+    (state.json ticket branches, the integration branch) or name-matched `ticket/*-<run_id>` are candidates, and one goes only when its
     tip is on the landed work (pre-squash tip, or the landed sha); a worktree with uncommitted tracked
     changes, untracked or ignored files of its own (unique_files), or a lock that is not a conductor
     attempt's, is left with its branch and reported (op_cleaned copies it into the leftovers)."""
@@ -629,15 +719,18 @@ def cleanup(pid, r, root):
     st = read_json(Path(r.get("run_dir") or "") / "state.json") or {}
     meta = st.get("_run") or {}
     tip = r.get("finished_tip") or (read_json(Path(r["run_dir"]) / "finished.json") or {}).get("tip")
-    # Candidates come ONLY from the run's own records (ticket branches in state.json, the integration
-    # branch); ancestry is the safety check before a delete, never the source of the set.
+    # Candidates: the run's own records (ticket branches in state.json, the integration branch) plus
+    # `ticket/*-<run_id>` branches matched by name (_name_matched_branches). Ancestry is the safety
+    # check before a delete, never the source of the set.
     recorded = {v.get("branch") for v in st.values() if isinstance(v, dict) and v.get("branch")}
-    recorded |= {meta.get("integration_branch"), r.get("branch")}
+    named = _name_matched_branches(repo, r, root)
+    recorded |= {meta.get("integration_branch"), r.get("branch")} | named
     branches = {b for b in recorded if b and b != default and rev(repo, b)
                 and (is_ancestor(repo, rev(repo, b), landed) or (tip and is_ancestor(repo, rev(repo, b), tip)))}
+    done = {"worktrees": [], "branches": [], "left": [
+        f"{b}: commits not on the landed work, branch and worktree kept" for b in sorted(named - branches)]}
     ticket_wts = {v.get("worktree") for v in st.values() if isinstance(v, dict) and v.get("worktree")}
     paths = {os.path.realpath(x) for x in ticket_wts | {meta.get("work")} if x}
-    done = {"worktrees": [], "branches": [], "left": []}
     wts = worktrees(repo)
     main_wt = os.path.realpath(wts[0]["path"]) if wts else None
     for w in wts[1:]:

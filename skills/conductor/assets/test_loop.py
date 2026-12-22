@@ -816,6 +816,128 @@ class Asks(Base):
         self.assertFalse(any(e["kind"] == "needs" for e in p["events"]))
 
 
+class NameMatchedCleanup(Base):
+    """cleanup() removes `ticket/*-<run_id>` worktrees and branches that state.json does not record."""
+    RID = "20261222T102125-demo-ab12"
+
+    def make(self, rid=None, tickets=("01-aaaa", "02-bbbb", "03-cccc"), extra=None):
+        rid = rid or self.RID
+        fx, repo = self.fx, self.fx.repo
+        rd = fx.tmp / "runs" / rid
+        rd.mkdir(parents=True)
+        (rd / "state.json").write_text("{}")  # an empty ticket list: nothing is recorded
+        fx.git("branch", f"driver/{rid}")
+        tip = fx.git("rev-parse", "main")
+        names = [f"ticket/{t}-{rid}" for t in tickets]
+        for i, b in enumerate(names):
+            fx.git("worktree", "add", "-q", "-b", b, str(fx.tmp / f"wt{i}"), "main")
+        if extra:
+            wt = fx.tmp / "wt0"
+            (wt / "extra.txt").write_text("x")
+            fx.git("add", "-A", cwd=wt)
+            fx.git("commit", "-q", "-m", "late", cwd=wt)
+        r = {"id": "a", "repo": str(repo), "default_ref": "main", "landed_sha": tip, "finished_tip": tip,
+             "run_dir": str(rd), "branch": f"driver/{rid}"}
+        return r, names
+
+    def run_cleanup(self, r, programmes=None):
+        real = L.all_programmes
+        L.all_programmes = lambda root: programmes if programmes is not None else [{"runs": [r]}]
+        try:
+            return L.cleanup("prog", r, self.fx.root)
+        finally:
+            L.all_programmes = real
+
+    def branches(self):
+        return set(self.fx.git("for-each-ref", "refs/heads", "--format=%(refname:short)").split())
+
+    def test_removes_all_ticket_worktrees_and_branches(self):
+        r, names = self.make()
+        done = self.run_cleanup(r)
+        self.assertEqual(done["left"], [])
+        self.assertEqual(sorted(done["branches"]), sorted(names + [f"driver/{self.RID}"]))
+        self.assertEqual(self.branches(), {"main"})
+        self.assertEqual(len(L.worktrees(self.fx.repo)), 1)
+
+    def test_ticket_with_commit_outside_finished_tip_is_left(self):
+        r, names = self.make(extra=True)
+        done = self.run_cleanup(r)
+        self.assertTrue(any(x.startswith(names[0]) for x in done["left"]), done["left"])
+        self.assertIn(names[0], self.branches())
+        self.assertTrue((self.fx.tmp / "wt0").is_dir())
+        self.assertNotIn(names[1], self.branches())
+
+    def test_wrong_shape_run_id_removes_no_name_matched_branch(self):
+        r, names = self.make(rid="foo")
+        self.fx.git("branch", "ticket/x-bar-foo", "main")
+        self.run_cleanup(r)
+        self.assertTrue(set(names) | {"ticket/x-bar-foo"} <= self.branches())
+
+    def test_run_id_shared_by_two_programmes_removes_no_name_matched_branch(self):
+        r, names = self.make()
+        twin = dict(r, id="b")
+        self.run_cleanup(r, programmes=[{"runs": [r]}, {"runs": [twin]}])
+        self.assertTrue(set(names) <= self.branches())
+
+    def test_unreadable_programme_file_removes_no_name_matched_branch(self):
+        r, names = self.make()
+        bad = L.P.state_root(self.fx.root) / "other"
+        bad.mkdir(parents=True)
+        (bad / "programme.json").write_text("{not json")
+        try:
+            self.run_cleanup(r)
+            self.assertTrue(set(names) <= self.branches())
+            self.assertTrue((self.fx.tmp / "wt0").is_dir())
+        finally:
+            (bad / "programme.json").unlink()  # the fixture teardown reads every programme
+
+    def test_same_run_id_in_another_repo_does_not_block(self):
+        r, names = self.make()
+        other = dict(r, repo=str(self.fx.tmp / "elsewhere"))
+        self.run_cleanup(r, programmes=[{"runs": [r]}, {"runs": [other]}])
+        self.assertEqual(self.branches(), {"main"})
+
+
+class UniqueFiles(unittest.TestCase):
+    """unique_files() judges rebuildable files by the cleanup skill's one list (prune_auto.is_artefact)."""
+
+    def repo(self, files):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        subprocess.run(["git", "init", "-q", d], check=True)
+        for f in files:
+            os.makedirs(os.path.dirname(os.path.join(d, f)), exist_ok=True)
+            open(os.path.join(d, f), "w").write("x")
+        return d
+
+    def test_rebuildable_files_are_not_unique(self):
+        d = self.repo([".husky/_/h", ".agent-surface/conformance.json", ".claude/rules/xcoach-front-desk.md"])
+        self.assertEqual(L.unique_files(d), [])
+        self.assertFalse(hasattr(L, "CACHE_DIRS"))
+
+    def test_allowed_file_under_wholly_ignored_dir_is_not_unique(self):
+        d = self.repo([".gitignore", ".claude/rules/xcoach-front-desk.md"])
+        open(os.path.join(d, ".gitignore"), "w").write(".claude/\n")
+        subprocess.run(["git", "-C", d, "add", ".gitignore"], check=True)
+        self.assertEqual(L.unique_files(d), [])
+        open(os.path.join(d, ".claude", "mine.md"), "w").write("x")
+        self.assertEqual(L.unique_files(d), [".claude/mine.md"])
+
+    def test_other_files_are_unique(self):
+        d = self.repo([".scratch/shots/a.png"])
+        self.assertEqual(L.unique_files(d), [".scratch/shots/a.png"])
+
+    def test_failed_import_fails_closed(self):
+        d = self.repo([".husky/_/h"])
+        real = L._load_is_artefact
+        L._load_is_artefact = lambda: None
+        try:
+            self.assertTrue(L.unique_files(d))
+        finally:
+            L._load_is_artefact = real
+
+
 class Install(unittest.TestCase):
     def test_install_loop_dry_run(self):
         sh = HERE / "install-loop.sh"
@@ -836,6 +958,71 @@ class Install(unittest.TestCase):
                                             capture_output=True).returncode, 0)
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ApiErrorResume(Base):
+    """A run attempt that ends with an API-error result and no finished.json is resumed, twice at most."""
+
+    def ended(self, tail, n=1):
+        """Start a run attempt on run a, end it, write `tail` as its log, settle it. Returns (programme, attempt)."""
+        if n == 1:
+            self.init([("a", ["1"], [])])
+        rd = self.fx.tmp / f"rd{n}"
+        rd.mkdir()
+        P.transact("prog", "loop-start-run", {"run": "a", "run_dir": str(rd), "attempt": {
+            "id": f"run-{n}", "kind": "run", "run": "a", "run_dir": str(rd), "default_branch": "main"}})
+        P.transact("prog", "attempt-start", {"id": f"run-{n}", "supervisor": {"pid": 1, "pid_start": "x"},
+                                             "session_id": f"sess-{n}", "ts": 1})
+        P.transact("prog", "attempt-exit", {"id": f"run-{n}", "exit_code": 1, "reason": "exit", "ts": 2})
+        adir = self.fx.root / "prog" / "attempts"
+        adir.mkdir(exist_ok=True)
+        (adir / f"run-{n}.log").write_text(tail)
+        L.settle("prog", self.prog(), self.fx.root)
+        return self.prog()
+
+    def api(self, n=1, sid=None):
+        return json.dumps({"type": "result", "terminal_reason": "api_error", "session_id": sid or f"sess-{n}"})
+
+    def test_api_error_resumes_without_a_stall(self):
+        p = self.ended("noise\n" + self.api() + "\n")
+        r = self.rn(p, "a")
+        self.assertEqual((p["events"], r["status"], r["api_retries"], r["resume_session_id"]),
+                         ([], "waiting", 1, "sess-1"))
+
+    def test_third_api_error_stalls(self):
+        for n in (1, 2):
+            p = self.ended(self.api(n), n)
+            self.assertEqual(self.rn(p, "a")["api_retries"], n)
+        p = self.ended(self.api(3), 3)
+        self.assertEqual([e["kind"] for e in p["events"]], ["stall"])
+
+    def test_other_tails_stall(self):
+        tails = ['{"type":"result","terminal_reason":"completed","session_id":"sess-1"}\n',
+                 self.api(1, "other") + "\n", "", "not json at all\n"]
+        for t in tails:
+            self.tearDown()
+            self.setUp()
+            p = self.ended(t)
+            self.assertEqual([e["kind"] for e in p["events"]], ["stall"], t)
+            self.assertNotIn("resume_session_id", self.rn(p, "a"))
+
+    def test_never_started_retry_keeps_the_resume_id(self):
+        p = self.ended(self.api())
+        rd = self.fx.tmp / "rd2"
+        rd.mkdir()
+        P.transact("prog", "loop-start-run", {"run": "a", "run_dir": str(rd), "attempt": {
+            "id": "run-2", "kind": "run", "run": "a", "run_dir": str(rd), "default_branch": "main",
+            "created": 1, "supervisor": None}})
+        self.assertNotIn("resume_session_id", self.rn(self.prog(), "a"))  # consumed by the start
+        P.transact("prog", "attempt-lost", {"id": "run-2", "reason": "never started", "now": time.time() + 500})
+        L.settle("prog", self.prog(), self.fx.root)
+        r = self.rn(self.prog(), "a")
+        self.assertEqual((r["status"], r["api_retries"], r["resume_session_id"]), ("waiting", 1, "sess-1"))
+
+    def test_old_programme_without_api_retries_validates(self):
+        self.init([("a", ["1"], [])])
+        self.assertEqual(P.validate(self.prog()), [])
+        self.assertNotIn("api_retries", self.rn(self.prog(), "a"))
 
 
 if __name__ == "__main__":

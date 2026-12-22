@@ -207,6 +207,69 @@ def main():
     apply_with(tools, ["r1", "r2"])
     check("a re-run launches only the row that never ran", len(launches) == 1, launches)
     check("no temp file left behind", not (run_dir / "results.json.tmp").exists())
+    # ── run launches (one per run row; the cap counts launches, not members) ──
+    run_row = {"key": "run-r-X", "repo": "r", "name": "run X", "run_id": "X", "programme": "prog-1", "conductor": True,
+               "members": [{"path": f"/w/{i}", "branch": f"ticket/{i}-X"} for i in range(16)]}
+    live = {"id": "repo-1::/w/main"}
+    sent = []
+    t2 = {"orca_launch": lambda sel, p: (sent.append((sel, p)), orca_launch(sel, p))[1]}
+    out = R.run_launch(dict(run_row, solo=True), "resume", live, t2, now, 0)
+    check("run Resume: one launch for 16 members, /conductor first, /flush last instruction",
+          out["status"] == "launched" and len(sent) == 1 and sent[0][1].startswith("/conductor prog-1\n") and "run X" in sent[0][1] and "/flush" in sent[0][1], (out, sent))
+    out = R.run_launch(run_row, "investigate", live, t2, now, 3)
+    check("run Investigate past the cap: a done bubble, no launch", out["status"] == "bubble" and len(sent) == 1, out)
+    out = R.run_launch(run_row, "investigate", None, t2, now, 0)
+    check("run launch with no Orca target: a done bubble", out["status"] == "bubble" and len(sent) == 1, out)
+    check("/conductor is an allowed handoff verb", "/conductor" in R.ALLOWED_VERBS)
+    # ── review fixes ──
+    solo_row = dict(run_row, solo=True)
+    out = R.run_launch(solo_row, "resume", live, t2, now, 0)
+    check("solo run Resume: /conductor then /flush", sent[-1][1].startswith("/conductor prog-1\n") and "/flush" in sent[-1][1], sent[-1])
+    loop = R.run_command(run_row, "resume")
+    check("loop run Resume: /conductor, Monitor poll of conduct.py status for done, then /flush; timeout or blocked posts a bubble",
+          loop.startswith("/conductor prog-1\n") and "Monitor" in loop and "24 hour" in loop and "conduct.py status" in loop
+          and "[done]" in loop and "run /flush" in loop and "done bubble" in loop and os.path.isfile(R.CONDUCT), loop)
+    for pid, ok in (("release.v1", True), ("a_b-c", True), ("..", False), ("a/b", False), (".hidden", False), ("a\0b", False),
+                    ("a;b", False), ("$(id)", False), ("a b", False), ("a\\b", False), ("x..y", False), ("", False)):
+        check(f"programme id {pid!r}: {'valid' if ok else 'refused'}", R.valid_programme_id(pid) == ok)
+    hf2 = os.path.join(tmp, "cond.md")
+    for line, want in (("/conductor my-programme", "/conductor my-programme"), ("/conductor my-programme; rm -rf x", f"/to-driver {hf2}"),
+                       ("/conductor ../x", f"/to-driver {hf2}"), ("/conductor $(id)", f"/to-driver {hf2}"),
+                       ("/conductor a b", f"/to-driver {hf2}"), ("/conductor", f"/to-driver {hf2}")):
+        Path(hf2).write_text("next:\n" + line + "\n")
+        check(f"handoff `{line}`", R.handoff_command(hf2) == want, R.handoff_command(hf2))
+    # ── review fix 3 ──
+    blk = dict(run_row, prun="search-build", rstatus="blocked")
+    bc = R.run_command(blk, "resume")
+    check("blocked run: the waiting transition comes before /conductor, with the programme run id",
+          "programme.py set prog-1 search-build waiting" in bc and bc.index("set prog-1 search-build waiting") < bc.index("/conductor prog-1") and os.path.isfile(R.PROGRAMME), bc)
+    check("blocked run: the wait needs the selected run to read landed, not only the programme done",
+          "[done]" in bc and "programme.py show prog-1" in bc and '$1=="search-build"' in bc and '$2=="landed"' in bc, bc)
+    bs = R.run_command(dict(blk, solo=True), "resume")
+    check("blocked solo run also transitions first", bs.index("set prog-1") < bs.index("/conductor prog-1"), bs)
+    check("a running run has no transition", "programme.py set" not in R.run_command(dict(run_row, prun="search-build", rstatus="running"), "resume"))
+    bad = R.run_command(dict(blk, prun="a;b"), "resume")
+    check("a bad run id never reaches a command line: status only, no flush", bad == "/conductor status prog-1" and "/flush" not in bad, bad)
+    for evil in (dict(run_row, prun="x'; touch pwned; #", rstatus="running"), dict(run_row, prun="x'; touch pwned; #"),
+                 dict(run_row, programme="p'; touch pwned; #"), dict(blk, programme="p'; touch pwned; #")):
+        out = R.run_command(evil, "resume")
+        check("a shell-unsafe programme or run id never reaches any command line", "pwned" not in out and "/flush" not in out, out)
+    check("fallback bubble carries /conductor status, never /flush as a command", '--copy "/conductor status prog-1"' in bc and 'carrying /flush' not in bc and '--copy "/flush' not in bc, bc)
+    ropt = dict(run_row, options=["Merge and push", "Resume, complete the work, and flush all", "Investigate", "Park"])
+    ip = R.run_command(ropt, "investigate")
+    check("Investigate roads come from the row's options, without Investigate itself",
+          "Merge and push" in ip and "Park" in ip and "Delete all" not in ip and "(Merge and push, Resume, Delete all" not in ip, ip)
+    sent.clear()
+    R.run_launch(run_row, "investigate", None, t2, now, 0)
+    out = R.run_launch(run_row, "investigate", None, t2, now, 0)
+    check("Investigate fallback bubble names Investigate", out["bubble"]["note"].startswith("Investigate "), out["bubble"]["note"])
+    out = R.run_launch(run_row, "resume", None, t2, now, 0)
+    check("Resume fallback bubble still names Resume", out["bubble"]["note"].startswith("Resume "), out["bubble"]["note"])
+    big = dict(run_row, repo="r" * 50, members=[{"path": "/w/" + "x" * 150 + str(i), "branch": "ticket/" + "y" * 80 + str(i)} for i in range(200)])
+    out = R.run_launch(big, "investigate", None, t2, now, 0)
+    cp = out["bubble"]["copy"]
+    check("a 200-member Investigate prompt fits the bubble whole", len(R.run_command(big, "investigate")) <= 4000
+          and cp == R.run_command(big, "investigate") and "more worktree" in cp, len(cp))
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all checks pass")
     return 1 if FAILS else 0
 
