@@ -972,11 +972,12 @@ def render(rows, read_only=False, results=None, consumed=None):
     rows_txt = (f"{plural(len(ab), 'abandoned row')} ({plural(len(run_rows), 'whole run')} covering "
                 f"{plural(sum(len(a['members']) for a in run_rows), 'worktree')})" if run_rows else plural(len(ab), 'abandoned worktree'))
     # The call and its price, in numbers: the sub line's first sentence and the verdict both carry it.
-    call = (f"Sending this back untouched approves {plural(decisions, 'decision')}: push {plural(tally[PUSH_NOW], 'repo')} now "
-            f"({plural(pushed[PUSH_NOW], 'commit')} to the remote), push {tally[PUSH_LATER]} after their running work lands "
-            f"({plural(pushed[PUSH_LATER], 'commit')}), hold {tally[HOLD]}, and {road_txt} for the "
+    push_txt = (f"push {plural(tally[PUSH_NOW], 'repo')} now ({plural(pushed[PUSH_NOW], 'commit')} to the remote), "
+                f"push {tally[PUSH_LATER]} after their running work lands ({plural(pushed[PUSH_LATER], 'commit')}), "
+                f"hold {tally[HOLD]}, and " if pu else "")  # no push rows: the clause is all zeros, so leave it out
+    call = (f"Sending this back untouched approves {plural(decisions, 'decision')}: {push_txt}{road_txt} for the "
             f"{rows_txt}" + (f" (the merges ship {plural(merged, 'commit')})" if roads.get("merge") else "")
-            + (f" (each run resume starts 1 thread that finishes the run and flushes it to production, {plural(resumes, 'thread')} in all)" if resumes else "")
+            + (f" (run resumes finish and flush each run, {plural(resumes, 'thread')} in all)" if resumes else "")
             + (f", the {plural(fin_count(fin), 'finished worktree')} in one question" if fin else "")
             + (f", and remove {plural(len(vbulk), 'unused Docker volume')} for good" if vbulk else "") + ".")
     if results:
