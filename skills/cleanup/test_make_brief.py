@@ -459,6 +459,7 @@ def test_runs(tmp):
     except KeyError as e:
         part = f"KeyError {e}"
     check("round two with only some rows answered keeps the others' questions", "KeyError" not in part and "## Q" in part, part[:200])
+    check("an --only apply leaves the bulk Finished question unanswered", "Your Q1 answer" not in part, part[:400])
     qs = re.findall(r"^## Q\d+ (.+?) ::", md, re.M)
     check("exactly one question for the run, one for the solo worktree", len(qs) == 2 and sum("run " + RID in q for q in qs) == 1, qs)
     sec = md[md.find("run " + RID + ": what happens"):]

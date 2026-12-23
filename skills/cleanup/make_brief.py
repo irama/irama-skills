@@ -926,7 +926,8 @@ def bulk_md(fin, results):
                     + (f" {plural(len(a['members']), 'worktree')}. Why it stopped: All work complete." if a.get("members") else "")
                     + (f" **What ran:** {plain(results[a['key']]['text'])}" if results and a["key"] in results else "") + "\n"
                     for a, got, (kw, clause) in fin)
-    if results:
+    done = bool(results) and any(a["key"] in results for a, _, _ in fin)  # an --only apply answers no bulk member
+    if done:
         ran = [results[a["key"]] for a, _, _ in fin if a["key"] in results]
         label = BULK_DELETE if any(counts(r).get("deleted") for r in ran) else "Left alone"
         head = f"## Your Q1 answer: {label} :: {plural(n, 'worktree')}\n"
@@ -934,7 +935,7 @@ def bulk_md(fin, results):
         head = f"## Q1 Delete these finished worktrees? :: {plural(n, 'worktree')}\n"
     body = ("Each one is finished or never started, its commits (if any) are safe, and it has no uncommitted file. "
             "Orca will not let these threads remove their own worktrees, so they wait here. Untick to keep them all for next cleanup.\n\n" + lines)
-    tick = "" if results else "\n" + choices(BULK_KEY, [BULK_DELETE], BULK_DELETE, {BULK_DELETE: (
+    tick = "" if done else "\n" + choices(BULK_KEY, [BULK_DELETE], BULK_DELETE, {BULK_DELETE: (
         f"removes {plural(n, 'folder')} and their branches. Each tip is tagged first and secret files are moved aside, "
         "so nothing is lost for good")})
     return head + body + tick
@@ -1102,7 +1103,8 @@ Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a
     md.append(f"\n## Docker tidy-up :: {plural(len(vols), 'unused volume')}\n")
     md.append("\n".join("- " + plain(x) for x in dk["lines"]) + "\n")
     if vbulk:
-        if results:
+        vdone = bool(results) and any(v["key"] in results for v in vbulk)  # an --only apply answers no bulk member
+        if vdone:
             ran = [results[v["key"]] for v in vbulk if v["key"] in results]
             label = VOL_BULK_REMOVE if any(r.get("status") == "volume removed" for r in ran) else "Kept"
             md.append(f"## Your Q{q} answer: {label} :: {plural(len(vbulk), 'volume')}\n")
@@ -1111,7 +1113,7 @@ Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a
         md.append("Cleanup looked inside each one. Every volume here is safe to remove for the reason on its line.\n\n" + "".join(
             f"- {plain(vol_label(v))} ({plain(v['size'])}): holds {plain(v.get('holds') or 'contents not read')}. {plain(v.get('why') or '')}"
             + (f" **What ran:** {plain(results[v['key']]['text'])}" if results and v["key"] in results else "") + "\n" for v in vbulk))
-        if not results:
+        if not vdone:
             md.append("\n" + choices(VOL_BULK_KEY, [VOL_BULK_REMOVE], VOL_BULK_REMOVE, {VOL_BULK_REMOVE: (
                 f"frees {plural(len(vbulk), 'volume')}. The data in them is gone for good. Certain: no container uses them now")}))
         q += 1
