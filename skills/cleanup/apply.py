@@ -91,13 +91,14 @@ def make_ask(question, choices):
 
 # ── re-check ─────────────────────────────────────────────────────────────────
 
-def problem_with(row, fresh, ctx):
+def problem_with(row, fresh, ctx, opt=None):
     """Why the row must not run now, or None: the tip, the cleanliness and the liveness the brief showed."""
     if fresh is None:
         return "the folder is gone"
     if fresh["tip"] != row["tip"]:
         return f"its tip moved from {MB.sha7(row['tip'])} to {MB.sha7(fresh['tip'])} since the brief"
-    if fresh.get("group") not in ("Abandoned", "Push"):
+    # Pruned (merged, on the remote, clean) only lowers the risk of an approved Delete: run it, never ask again
+    if fresh.get("group") not in ("Abandoned", "Push") and not (opt == MB.DELETE and fresh.get("group") == "Pruned"):
         return f"it now reads {fresh.get('group')}, not Abandoned or Push ({fresh.get('reason')})"
     if fresh.get("status_failed") or fresh.get("dirty_count") is None or fresh.get("untracked_count") is None:
         return "git status failed, so cleanliness is unknown"
@@ -311,7 +312,7 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
         if row["key"].startswith("push-"):
             pushes.setdefault(row["path"], {"merged": []}).update(shown=res["opt"] == MB.PUSH_NOW, row=row)
 
-    def recheck(row):
+    def recheck(row, opt=None):
         """(repo, w, fresh, why): the worktree's facts now, and why it may not be acted on (None when it may)."""
         repo, w = find(d, row["path"])
         if repo is None:
@@ -319,7 +320,7 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
         fresh = PA.fresh_facts(repo, w, ctx_fn, orca_fn, claims_fn)
         if reapply and fresh:
             row.update(tip=fresh["tip"], dirty_count=fresh.get("dirty_count"), untracked_count=fresh.get("untracked_count"))
-        return repo, w, fresh, problem_with(row, fresh, ctx_fn(orca_ok))
+        return repo, w, fresh, problem_with(row, fresh, ctx_fn(orca_ok), opt)
 
     def run_orca(row):
         """The Orca row to launch a run thread in: the run's work worktree, or the repo's main checkout when that is gone."""
@@ -335,7 +336,7 @@ def apply_all(rows, d, payload, run_dir, home, ctx_fn, orca_fn, claims_fn, tools
     def act(row, opt, res, key):
         """One worktree: re-check it, then run `opt`. Resume and Merge record into `res`, the result kept under `key`."""
         nonlocal launched
-        repo, w, fresh, why = recheck(row)
+        repo, w, fresh, why = recheck(row, opt)
         if repo is None:
             return {"status": "failed", "text": "Not found in this run's discovery, so nothing ran."}
         if why:

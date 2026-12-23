@@ -421,6 +421,12 @@ def test_standalone_work(tmp):
     rec = {"id": "b", "status": "blocked", "programme": "p", "work": ["/x"]}
     row = M.make_run_row("sa", "R1", [mem], rec, False, [], got)
     check("a conductor record's work wins; its run id and status ride on the row", row["work"] == ["/x"] and row["prun"] == "b" and row["rstatus"] == "blocked", row)
+    tk, own = "/m/.scratch/driver-runs/R1/handoffs/01.md", "/m/docs/HANDOFF.md"
+    hm = dict(mem, handoffs=[tk, own])
+    row = M.make_run_row("sa", "R1", [hm], rec, False, [], got)
+    check("a conductor run drops its own per-ticket handoffs, keeps a real handoff", row["handoffs"] == [own], row["handoffs"])
+    row = M.make_run_row("sa", "R1", [hm], None, False, [], got)
+    check("a stand-alone driver run keeps its ticket handoffs", row["handoffs"] == sorted([tk, own]), row["handoffs"])
 
 
 def test_runs(tmp):
@@ -448,6 +454,11 @@ def test_runs(tmp):
     check("closed programme with no handoff defaults to Investigate",
           M.default_recommendation(dict(base, pstatus="done", options=M.run_options(dict(base, pstatus="done"), rr["members"], rr["members"][0]))) == M.INVESTIGATE)
     md = M.render(rows)
+    try:
+        part = M.render(rows, False, {"push-other-abc": {"label": "Push now", "status": "pushed", "text": "x"}}, "r2-1")
+    except KeyError as e:
+        part = f"KeyError {e}"
+    check("round two with only some rows answered keeps the others' questions", "KeyError" not in part and "## Q" in part, part[:200])
     qs = re.findall(r"^## Q\d+ (.+?) ::", md, re.M)
     check("exactly one question for the run, one for the solo worktree", len(qs) == 2 and sum("run " + RID in q for q in qs) == 1, qs)
     sec = md[md.find("run " + RID + ": what happens"):]

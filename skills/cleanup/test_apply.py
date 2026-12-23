@@ -448,6 +448,9 @@ def main():
     okctx = {"now": time.time(), "sessions": [], "proc_cwds": [], "orca_ok": True}
     prow = {"tip": "t", "dirty_count": 0, "untracked_count": 0}
     check("re-check: clean fresh row passes", A.problem_with(prow, dict(base), okctx) is None, A.problem_with(prow, dict(base), okctx))
+    check("re-check: an approved Delete runs on a worktree that now reads Pruned",
+          A.problem_with(prow, dict(base, group="Pruned", reason="r"), okctx, A.MB.DELETE) is None)
+    check("re-check: Park on a worktree that now reads Pruned still asks", A.problem_with(prow, dict(base, group="Pruned", reason="r"), okctx, A.MB.PARK) is not None)
     check("re-check: a changed group asks", "Running" in (A.problem_with(prow, dict(base, group="Running", reason="r"), okctx) or ""))
     check("re-check: Orca unavailable asks", A.problem_with(prow, dict(base), dict(okctx, orca_ok=False)) is not None)
     check("re-check: process check unavailable asks", A.problem_with(prow, dict(base), dict(okctx, proc_cwds=None)) is not None)

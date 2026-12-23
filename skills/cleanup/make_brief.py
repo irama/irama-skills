@@ -466,7 +466,9 @@ def make_run_row(repo, rid, members, rec=None, landed=False, titles=(), work=())
            "dirty_files": [], "dirty_count": total("dirty_count"), "untracked_count": total("untracked_count"),
            "commits": total("commits"), "ahead_of_remote_default": None if None in aheads else sum(aheads),
            "last_commit_ts": max((m.get("last_commit_ts") or 0 for m in members), default=0), "log": "",
-           "handoffs": sorted({h for m in members for h in m.get("handoffs") or []}),
+           # a conductor run's own per-ticket handoffs are the loop's inputs, never a resume point for the run
+           "handoffs": sorted({h for m in members for h in m.get("handoffs") or []
+                               if not (rec and f"/driver-runs/{rid}/handoffs/" in h)}),
            "closings": sorted({c for m in members for c in m.get("closings") or []}),
            "session": None, "diff": NO_DIFF, "conductor": bool(rec), "programme": rec.get("programme"), "solo": bool(rec.get("solo")), "pstatus": rec.get("pstatus"), "work": rec.get("work") or list(work), "prun": rec.get("id"), "rstatus": rec.get("status"),
            "landed": landed, "delete_safe": landed, "never_moved": False, "classified_delete": False,
@@ -862,7 +864,7 @@ DEFS = [("Worktree", "a second working folder of a repo, on its own branch, wher
 
 def answered(results, key, q, question, tag):
     """Round one asks `Qn question`; round two keeps the section as `Your Qn answer: <what was picked>`."""
-    if results:
+    if results and key in results:  # an --only apply leaves the other rows unanswered: they keep their question
         return f"## Your Q{q} answer: {plain(results[key]['label'])} :: {tag}\n"
     return f"## Q{q} {question} :: {tag}\n"
 
@@ -1062,7 +1064,7 @@ Cleanup {verb} these without asking, because each one passed the prune guards an
             md.append("**Already waiting:** " + "; ".join(
                 f"thread {plain(h['thread'])} holds {plain(h['key'])} at {plain(h['state'])}" + (f": {plain(h['note'])}" if h["note"] else "") for h in p["held"]) +
                 ". That thread may know main is not ready to deploy, so Hold is recommended.\n")
-        md.append(outcome_md(results[p["key"]]) if results else choices(p["key"], p["options"], p["recommendation"], push_costs(p)))
+        md.append(outcome_md(results[p["key"]]) if results and p["key"] in results else choices(p["key"], p["options"], p["recommendation"], push_costs(p)))
         q += 1
     if not pu:
         md.append("\nNo repo has unpushed commits on local main.\n")
@@ -1081,7 +1083,7 @@ Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a
             md.append(f"**Why it stopped:** {plain(stopped_of(got, a))}\n")
             if a["unique"]:
                 md.append("**Worktrees holding uncommitted or untracked files:** " + ", ".join(map(plain, a["unique"])) + ".\n")
-            md.append(outcome_md(results[a["key"]]) if results else choices(a["key"], a["options"], rec, run_costs(a)))
+            md.append(outcome_md(results[a["key"]]) if results and a["key"] in results else choices(a["key"], a["options"], rec, run_costs(a)))
             q += 1
             continue
         md.append(answered(results, a["key"], q, f"{plain(a['repo'])} / {plain(a['name'])}: what happens to it?", plain(a['branch'] or 'detached')))
@@ -1090,7 +1092,7 @@ Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a
         md.append(f"**Why it stopped:** {plain(got.get('Why it stopped') or 'Unknown. Cleanup saw: ' + a['reason'] + '.')}\n")
         if MERGE in a["options"] or dirty_of(a):  # the diff belongs only on a row where the owner judges code
             md.append(diff_block(a))
-        md.append(outcome_md(results[a["key"]]) if results else choices(a["key"], a["options"], rec, road_costs(a)))
+        md.append(outcome_md(results[a["key"]]) if results and a["key"] in results else choices(a["key"], a["options"], rec, road_costs(a)))
         q += 1
     if not edge:
         md.append("\nNo edge cases this week.\n")
@@ -1120,7 +1122,7 @@ Only the edge cases: work that is partial, uncommitted, unmerged or waiting on a
         md.append(f"**What it holds:** {plain(v.get('holds') or 'contents not read')}.\n")
         if v.get("why"):
             md.append(f"**Why {'keep' if v['recommendation'] == KEEP_VOL else 'remove'} it:** {plain(v['why'])}\n")
-        md.append(outcome_md(results[v["key"]]) if results else choices(
+        md.append(outcome_md(results[v["key"]]) if results and v["key"] in results else choices(
             v["key"], v["options"], v["recommendation"],
             {REMOVE_VOL: f"frees {plain(v['size'])} and the data in it is gone for good. Certain: no container uses it now",
              KEEP_VOL: "costs the disk space it holds. Nothing is lost"}))
